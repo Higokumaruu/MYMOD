@@ -1,0 +1,52 @@
+name: Build AML Plugin (64-bit)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r24
+
+      - name: Ambil header AML resmi
+        run: |
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git /tmp/aml_repo
+          AML_HEADER=$(find /tmp/aml_repo -name "amlmod.h" | head -n 1)
+          if [ -z "$AML_HEADER" ]; then
+            echo "File amlmod.h tidak ditemukan di repo AndroidModLoader."
+            exit 1
+          fi
+          AML_MOD_DIR=$(dirname "$AML_HEADER")
+          echo "Header ditemukan di: $AML_MOD_DIR"
+          cp -r "$AML_MOD_DIR" ./mod
+          ls -la ./mod
+          echo "=== METHOD IAML.H ==="
+          grep -n "virtual " ./mod/iaml.h || true
+          echo "=== CEK JNI/JAVA ==="
+          grep -nE "JNI|Java|Activity|GetEnv|VM" ./mod/iaml.h ./mod/localref.h || true
+
+      - name: Compile plugin (.so)
+        run: |
+          ${{ steps.setup-ndk.outputs.ndk-path }}/ndk-build \
+            NDK_PROJECT_PATH=. \
+            APP_BUILD_SCRIPT=./Android.mk \
+            NDK_APPLICATION_MK=./Application.mk
+          ls -la ./libs/arm64-v8a
+
+      - name: Upload hasil build (.zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-mod
+          path: ./libs
+          
