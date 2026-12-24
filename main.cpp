@@ -813,11 +813,10 @@ static void cekSemuaSlotAML()
 // =======================================================
 static std::uintptr_t cariSimbol(void* handle, const char* nama)
 {
-    if (handle == nullptr || nama == nullptr) return 0;
-    std::uintptr_t addr = (aml != nullptr) ? aml->GetSym(handle, nama) : 0;
-    if (addr == 0) addr = reinterpret_cast<std::uintptr_t>(dlsym(handle, nama));
-    return addr;
+    if (handle == nullptr || nama == nullptr || aml == nullptr) return 0;
+    return aml->GetSym(handle, nama);
 }
+
 
 static bool cekPasanganModelInfoTable(std::uintptr_t tableAddr)
 {
@@ -928,7 +927,7 @@ static void muatSimbolDasarDanExport(void* handle)
     gFnRwStreamOpen = reinterpret_cast<FnRwStreamOpen>(
         cariSimbol(handle, "_Z12RwStreamOpen12RwStreamType18RwStreamAccessTypePKv"));
     gFnRwStreamClose = reinterpret_cast<FnRwStreamClose>(
-        cariSimbol(handle, "_Z14RwStreamCloseP8RwStreamPv"));
+    cariSimbol(handle, "_Z13RwStreamCloseP8RwStreamPv"));
     gFnRwStreamInit = reinterpret_cast<FnRwStreamInit>(
         cariSimbol(handle, "_Z19_rwStreamInitializeP8RwStreami12RwStreamType18RwStreamAccessTypePKv"));
     gFnRpClumpStreamWrite = reinterpret_cast<FnRpClumpStreamWrite>(
