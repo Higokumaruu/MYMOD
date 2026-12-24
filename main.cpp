@@ -1,8 +1,12 @@
 #include <mod/amlmod.h>
 #include <android/log.h>
 #include <jni.h>
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
+#include <csetjmp>
+#include <csignal>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -16,14 +20,17 @@
 #include <errno.h>
 #include <link.h>
 #include <mutex>
+#include <pthread.h>
 #include <string>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <type_traits>
 #include <unistd.h>
+#include <vector>
 
-MYMOD(net.higokumaruu.dffunlock, DFF Unlock Recon, 0.1, Higokumaruu)
+MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.2, Higokumaruu)
 NEEDGAME(com.rockstargames.gtasa)
 
 // =======================================================
@@ -41,13 +48,22 @@ static bool gBisaForeground = false;
 struct PengaturanDffUnlock
 {
     bool aktif = true;
-    bool selaluTampil = false; // 0=kontekstual (naik/dekat kendaraan), 1=selalu muncul
-    float jarakDeteksi = 6.5f; // radius deteksi kendaraan terdekat saat jalan kaki (meter)
+    bool selaluTampil = false;
+    float jarakDeteksi = 6.5f;
+
     int lebarDp = 86;
     int tinggiDp = 40;
     int transparansi = 88;
-    int posX = -1; // -1 = posisi otomatis
+    int posX = -1;
     int posY = -1;
+
+    // [Export]
+    int sumberClump = 0;      // 0=auto (prefer template modelInfo+0x40), 1=instance ent+0x20, 2=keduanya
+    bool binMeshTriList = true;
+    bool stripJunkExt = true;
+    bool stampRwVersion = true;
+    bool simpanRaw = false;
+    bool injectNodeName = true;
 };
 
 static PengaturanDffUnlock gCfg;
@@ -56,16 +72,15 @@ static std::string gPathConfigDir;
 static std::string gPathIni;
 static std::string gPathLog;
 static std::string gPathRecon;
-static std::string gPathReconMirror;
 static std::string gWritableUnprotectedDir;
+static std::string gPathOutDir;
 
 // =======================================================
 // 2. STATE RUNTIME, JNI OVERLAY & SINKRONISASI
 // =======================================================
-// Mode tombol kontekstual: 0=HIDE, 1=IN_VEH, 2=NEAR_VEH, 3=IDLE (jika SelaluTampil=1)
 static std::atomic<int> gTargetMode(0);
 static std::atomic<int> gTargetKind(0);
-static std::atomic<bool> gMintaRecon(false);
+static std::atomic<bool> gMintaExport(false);
 static std::atomic<bool> gMintaVibro(false);
 static std::atomic<bool> gTombolDibuat(false);
 static std::atomic<bool> gTaskSedangJalan(false);
@@ -73,7 +88,6 @@ static std::atomic<int> gLayarW(2400);
 static std::atomic<int> gLayarH(1080);
 static std::atomic<std::int64_t> gLastTouchHitMs(0);
 
-// Antrean toast aman lintas thread (dikuras di Java UI thread via JNI Toast)
 struct PesanToast
 {
     std::string teks;
@@ -86,17 +100,16 @@ static std::atomic<bool> gAdaToastMenunggu(false);
 static constexpr std::size_t kMaxAntreanToast = 6;
 
 static int gUiModeApplied = -1;
-static int gReconCounter = 0;
+static int gExportCounter = 0;
 static bool gSudahLogTungguActivity = false;
 static bool gSudahLogTungguToken = false;
 static bool gGameLoopPernahJalan = false;
-static bool gSudahReconAwal = false;
+static bool gSudahInitSimbol = false;
 static double gWaktuCobaBuat = -10.0;
 static double gWaktuPollTerakhir = -10.0;
 static double gWaktuScanTargetTerakhir = -10.0;
-static double gWaktuReconTerakhir = -10.0;
+static double gWaktuExportTerakhir = -10.0;
 
-// Referensi JNI (hanya disentuh di UI thread)
 static bool gPakaiWindowManager = false;
 static jobject gActivityRef = nullptr;
 static jobject gAppCtxRef = nullptr;
@@ -146,23 +159,34 @@ struct LepasTaskGuard
 // =======================================================
 // 3. TIPE & SIMBOL LIBGTASA.SO
 // =======================================================
-struct CVector
+struct CVector { float x, y, z; };
+struct DffVec2 { float x, y; };
+struct KamuiColBox { CVector m_vecMin, m_vecMax; };
+
+enum RwStreamType : std::int32_t
 {
-    float x;
-    float y;
-    float z;
+    rwNASTREAM = 0,
+    rwSTREAMFILE = 1,
+    rwSTREAMFILENAME = 2,
+    rwSTREAMMEMORY = 3,
+    rwSTREAMCUSTOM = 4
 };
 
-struct DffVec2
+enum RwStreamAccessType : std::int32_t
 {
-    float x;
-    float y;
+    rwNASTREAMACCESS = 0,
+    rwSTREAMREAD = 1,
+    rwSTREAMWRITE = 2,
+    rwSTREAMAPPEND = 3
 };
 
-struct KamuiColBox
+struct RwStreamCustom
 {
-    CVector m_vecMin;
-    CVector m_vecMax;
+    std::int32_t (*sfnclose)(void* data);
+    std::uint32_t (*sfnread)(void* data, void* buffer, std::uint32_t length);
+    std::int32_t (*sfnwrite)(void* data, const void* buffer, std::uint32_t length);
+    std::int32_t (*sfnskip)(void* data, std::uint32_t offset);
+    void* data;
 };
 
 using FnGameProcess = void (*)();
@@ -172,9 +196,18 @@ using FnFindPlayerCoors = CVector (*)(int);
 using FnFindObjectsInRange = void (*)(const CVector*, float, bool, short*, short, void**, bool, bool, bool, bool, bool);
 using FnGetBoundCentre = void (*)(void*, CVector*);
 using FnGetColModel = void* (*)(void*);
-using FnRpAnimClumpIsInit = int (*)(void*);
 using FnTouchIsDown = bool (*)(int);
 using FnTouchGetPos = DffVec2 (*)(int);
+
+using FnRwStreamOpen = void* (*)(RwStreamType, RwStreamAccessType, const void*);
+using FnRwStreamClose = std::int32_t (*)(void*, void*);
+using FnRwStreamInit = void* (*)(void*, std::int32_t, RwStreamType, RwStreamAccessType, const void*);
+using FnRpClumpStreamWrite = void* (*)(void*, void*);
+using FnRpAtomicCB = void* (*)(void*, void*);
+using FnRpClumpForAllAtomics = void* (*)(void*, FnRpAtomicCB, void*);
+using FnGetFrameNodeName = const char* (*)(void*);
+using FnRpAnimFrameGetName = const char* (*)(void*);
+using FnGetPipelineID = std::uint32_t (*)(void*);
 
 static FnGameProcess Orig_CGameProcess = nullptr;
 static FnFindPlayerPed gFnFindPlayerPed = nullptr;
@@ -183,9 +216,17 @@ static FnFindPlayerCoors gFnFindPlayerCoors = nullptr;
 static FnFindObjectsInRange gFnFindObjectsInRange = nullptr;
 static FnGetBoundCentre gFnGetBoundCentre = nullptr;
 static FnGetColModel gFnGetColModel = nullptr;
-static FnRpAnimClumpIsInit gFnRpAnimClumpIsInit = nullptr;
 static FnTouchIsDown gFnTouchIsDown = nullptr;
 static FnTouchGetPos gFnTouchGetPos = nullptr;
+
+static FnRwStreamOpen gFnRwStreamOpen = nullptr;
+static FnRwStreamClose gFnRwStreamClose = nullptr;
+static FnRwStreamInit gFnRwStreamInit = nullptr;
+static FnRpClumpStreamWrite gFnRpClumpStreamWrite = nullptr;
+static FnRpClumpForAllAtomics gFnRpClumpForAllAtomics = nullptr;
+static FnGetFrameNodeName gFnGetFrameNodeName = nullptr;
+static FnRpAnimFrameGetName gFnRpAnimFrameGetName = nullptr;
+static FnGetPipelineID gFnGetPipelineID = nullptr;
 
 static std::uintptr_t gZtvAutomobile = 0;
 static std::uintptr_t gZtvVehicle = 0;
@@ -198,10 +239,8 @@ static std::uintptr_t gZtvTrain = 0;
 static std::uintptr_t gZtvMonster = 0;
 static std::uintptr_t gZtvTrailer = 0;
 static std::uintptr_t gZtvQuad = 0;
-static std::uintptr_t gZtvPed = 0;
-static std::uintptr_t gZtvPlayerPed = 0;
-static std::uintptr_t gZtvObject = 0;
 
+static std::uintptr_t gLibGtasaBase = 0;
 static std::uintptr_t gPtrStreamingInfoBase = 0;
 static std::string gStreamingInfoSrc = "none";
 static std::uintptr_t gPtrModelInfoPtrs = 0;
@@ -245,16 +284,12 @@ static inline std::uintptr_t stripTbiPtr(std::uintptr_t p)
 
 static int batasiInt(int v, int lo, int hi)
 {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
 static float batasiFloat(float v, float lo, float hi)
 {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
 static std::string rapikanTeks(const std::string& teks)
@@ -263,6 +298,45 @@ static std::string rapikanTeks(const std::string& teks)
     if (a == std::string::npos) return "";
     std::size_t b = teks.find_last_not_of(" \t\r\n");
     return teks.substr(a, b - a + 1);
+}
+
+static std::string bersihkanNamaFile(const std::string& raw, std::uint16_t modelId)
+{
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size() && out.size() < 32; ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (std::isalnum(c) || c == '_' || c == '-')
+            out.push_back(static_cast<char>(c));
+    }
+    if (out.empty())
+    {
+        char tmp[32];
+        std::snprintf(tmp, sizeof(tmp), "veh_%u", static_cast<unsigned>(modelId));
+        out = tmp;
+    }
+    return out;
+}
+
+static bool fileSudahAda(const std::string& path)
+{
+    struct stat st{};
+    return (stat(path.c_str(), &st) == 0);
+}
+
+static std::string buatPathUnik(const std::string& dir, const std::string& base, const std::string& ext)
+{
+    std::string p = dir + base + ext;
+    if (!fileSudahAda(p)) return p;
+    for (int i = 2; i <= 999; ++i)
+    {
+        char suf[24];
+        std::snprintf(suf, sizeof(suf), "_%d", i);
+        p = dir + base + suf + ext;
+        if (!fileSudahAda(p)) return p;
+    }
+    return dir + base + "_last" + ext;
 }
 
 static bool bacaMemAman(std::uintptr_t addr, void* outBuf, std::size_t len)
@@ -281,6 +355,69 @@ static bool bacaMemAman(std::uintptr_t addr, void* outBuf, std::size_t len)
     }
     close(pfd[0]);
     close(pfd[1]);
+    return ok;
+}
+
+static bool bacaCStrAman(std::uintptr_t addr, std::string* out, std::size_t maxLen = 64)
+{
+    if (out == nullptr) return false;
+    out->clear();
+    std::uintptr_t clean = stripTbiPtr(addr);
+    if (clean <= 0x10000ULL) return false;
+    char buf[128] = {};
+    if (maxLen >= sizeof(buf)) maxLen = sizeof(buf) - 1;
+    // Baca bertahap agar tidak melewati batas page jika string pendek
+    std::size_t pos = 0;
+    while (pos < maxLen)
+    {
+        std::size_t step = (maxLen - pos < 16) ? (maxLen - pos) : 16;
+        if (!bacaMemAman(clean + pos, buf + pos, step))
+        {
+            // Coba byte per byte pada ujung page
+            for (std::size_t k = 0; k < step && pos + k < maxLen; ++k)
+            {
+                unsigned char ch = 0;
+                if (!bacaMemAman(clean + pos + k, &ch, 1)) return (pos + k > 0);
+                buf[pos + k] = static_cast<char>(ch);
+                if (ch == 0)
+                {
+                    out->assign(buf, pos + k);
+                    return true;
+                }
+            }
+            return (pos > 0);
+        }
+        for (std::size_t k = 0; k < step; ++k)
+        {
+            if (buf[pos + k] == '\0')
+            {
+                out->assign(buf, pos + k);
+                return true;
+            }
+        }
+        pos += step;
+    }
+    out->assign(buf, maxLen);
+    return true;
+}
+
+static bool tulisFileBiner(const std::string& path, const void* data, std::size_t len, std::string* outErr)
+{
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr)
+    {
+        if (outErr != nullptr) *outErr = std::strerror(errno);
+        return false;
+    }
+    bool ok = true;
+    if (len > 0)
+        ok = (std::fwrite(data, 1, len, f) == len);
+    if (!ok && outErr != nullptr) *outErr = std::strerror(errno);
+    if (std::fclose(f) != 0 && ok)
+    {
+        ok = false;
+        if (outErr != nullptr) *outErr = std::strerror(errno);
+    }
     return ok;
 }
 
@@ -305,37 +442,29 @@ static void tulisLog(const char* pesan, bool timpaBaru = false)
 static void tulisRecon(const char* pesan, bool timpaBaru = false)
 {
     tulisBarisFile(gPathRecon, pesan, timpaBaru);
-    if (!gPathReconMirror.empty() && gPathReconMirror != gPathRecon)
-    {
-        tulisBarisFile(gPathReconMirror, pesan, timpaBaru);
-    }
 }
 
-static void hexDumpAman(const char* judul, std::uintptr_t addr, std::size_t len)
+static void hexDumpAman(const std::string& path, const char* judul, std::uintptr_t addr, std::size_t len)
 {
     if (len > 256) len = 256;
     unsigned char buf[256] = {};
-    char head[160];
+    char head[180];
     if (!bacaMemAman(addr, buf, len))
     {
         std::snprintf(head, sizeof(head), "%s @ 0x%llX -> GAGAL BACA",
                       judul, static_cast<unsigned long long>(stripTbiPtr(addr)));
-        tulisRecon(head);
+        tulisBarisFile(path, head, false);
         return;
     }
     std::snprintf(head, sizeof(head), "%s @ 0x%llX (%zu byte):",
                   judul, static_cast<unsigned long long>(stripTbiPtr(addr)), len);
-    tulisRecon(head);
-
+    tulisBarisFile(path, head, false);
     for (std::size_t off = 0; off < len; off += 16)
     {
         char line[140];
-        int p = std::snprintf(line, sizeof(line), " +%02zX: ", off);
+        int p = std::snprintf(line, sizeof(line), "  +%02zX: ", off);
         for (std::size_t k = 0; k < 16 && (off + k) < len; ++k)
-        {
-            p += std::snprintf(line + p, sizeof(line) - static_cast<std::size_t>(p),
-                               "%02X ", buf[off + k]);
-        }
+            p += std::snprintf(line + p, sizeof(line) - static_cast<std::size_t>(p), "%02X ", buf[off + k]);
         p += std::snprintf(line + p, sizeof(line) - static_cast<std::size_t>(p), " |");
         for (std::size_t k = 0; k < 16 && (off + k) < len; ++k)
         {
@@ -344,7 +473,7 @@ static void hexDumpAman(const char* judul, std::uintptr_t addr, std::size_t len)
         }
         line[p++] = '|';
         line[p] = '\0';
-        tulisRecon(line);
+        tulisBarisFile(path, line, false);
     }
 }
 
@@ -392,18 +521,15 @@ static void tampilkanToastDiUI(JNIEnv* env, jobject ctx, const char* teks, bool 
         if (clsToast != nullptr) env->DeleteLocalRef(clsToast);
         return;
     }
-
     jmethodID midMakeText = env->GetStaticMethodID(
         clsToast, "makeText",
-        "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"
-    );
+        "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;");
     jmethodID midShow = env->GetMethodID(clsToast, "show", "()V");
     if (cekErrorJNI(env, "GetMethodID Toast") || midMakeText == nullptr || midShow == nullptr)
     {
         env->DeleteLocalRef(clsToast);
         return;
     }
-
     jstring jTeks = env->NewStringUTF(teks);
     if (cekErrorJNI(env, "NewStringUTF Toast") || jTeks == nullptr)
     {
@@ -411,15 +537,12 @@ static void tampilkanToastDiUI(JNIEnv* env, jobject ctx, const char* teks, bool 
         env->DeleteLocalRef(clsToast);
         return;
     }
-
-    jint durasi = panjang ? 1 : 0; // Toast.LENGTH_LONG / Toast.LENGTH_SHORT
-    jobject toastObj = env->CallStaticObjectMethod(clsToast, midMakeText, ctx, jTeks, durasi);
+    jobject toastObj = env->CallStaticObjectMethod(clsToast, midMakeText, ctx, jTeks, panjang ? 1 : 0);
     if (!cekErrorJNI(env, "Toast.makeText") && toastObj != nullptr)
     {
         env->CallVoidMethod(toastObj, midShow);
         cekErrorJNI(env, "Toast.show");
     }
-
     if (toastObj != nullptr) env->DeleteLocalRef(toastObj);
     env->DeleteLocalRef(jTeks);
     env->DeleteLocalRef(clsToast);
@@ -446,17 +569,13 @@ static void kurasAntreanToastDiUI(JNIEnv* env, jobject fallbackCtx)
         ctx = aml->GetCurrentActivity();
     if (ctx == nullptr)
         ctx = fallbackCtx;
-
     if (ctx == nullptr)
     {
         tulisLog("TOAST DILEWATI: Context UI NULL.");
         return;
     }
-
     for (std::size_t i = 0; i < lokal.size(); ++i)
-    {
         tampilkanToastDiUI(env, ctx, lokal[i].teks.c_str(), lokal[i].panjang);
-    }
 }
 
 static void setTeksTombol(JNIEnv* env, jobject btn, const char* teks)
@@ -490,7 +609,7 @@ static const char* namaJenisKendaraan(int kind)
 }
 
 // =======================================================
-// 5. BACA / BUAT DffUnlock.ini
+// 5. BACA / BUAT DffUnlock.ini & FOLDER OUTPUT
 // =======================================================
 static void buatConfigBawaan(const std::string& pathIni)
 {
@@ -498,8 +617,11 @@ static void buatConfigBawaan(const std::string& pathIni)
     if (f == nullptr) return;
     std::fprintf(f, "[Umum]\nAktif=%d\nSelaluTampil=%d\nJarakDeteksi=%.1f\n\n",
                  gCfg.aktif ? 1 : 0, gCfg.selaluTampil ? 1 : 0, gCfg.jarakDeteksi);
-    std::fprintf(f, "[Tombol]\nLebarDp=%d\nTinggiDp=%d\nTransparansi=%d\nPosX=%d\nPosY=%d\n",
+    std::fprintf(f, "[Tombol]\nLebarDp=%d\nTinggiDp=%d\nTransparansi=%d\nPosX=%d\nPosY=%d\n\n",
                  gCfg.lebarDp, gCfg.tinggiDp, gCfg.transparansi, gCfg.posX, gCfg.posY);
+    std::fprintf(f, "[Export]\nSumberClump=%d\nBinMeshTriList=%d\nStripJunkExt=%d\nStampRwVersion=%d\nSimpanRaw=%d\nInjectNodeName=%d\n",
+                 gCfg.sumberClump, gCfg.binMeshTriList ? 1 : 0, gCfg.stripJunkExt ? 1 : 0,
+                 gCfg.stampRwVersion ? 1 : 0, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0);
     std::fclose(f);
 }
 
@@ -541,9 +663,74 @@ static void muatConfig(const std::string& pathIni)
             else if (k == "PosX") gCfg.posX = std::atoi(v.c_str());
             else if (k == "PosY") gCfg.posY = std::atoi(v.c_str());
         }
+        else if (sec == "Export")
+        {
+            if (k == "SumberClump") gCfg.sumberClump = batasiInt(std::atoi(v.c_str()), 0, 2);
+            else if (k == "BinMeshTriList") gCfg.binMeshTriList = (std::atoi(v.c_str()) != 0);
+            else if (k == "StripJunkExt") gCfg.stripJunkExt = (std::atoi(v.c_str()) != 0);
+            else if (k == "StampRwVersion") gCfg.stampRwVersion = (std::atoi(v.c_str()) != 0);
+            else if (k == "SimpanRaw") gCfg.simpanRaw = (std::atoi(v.c_str()) != 0);
+            else if (k == "InjectNodeName") gCfg.injectNodeName = (std::atoi(v.c_str()) != 0);
+        }
     }
     std::fclose(f);
     gAlphaSiap = static_cast<float>(gCfg.transparansi) / 100.0f;
+}
+
+static bool tesTulisFile(const std::string& dir, std::string* outErr)
+{
+    std::string testPath = dir;
+    if (testPath.empty()) return false;
+    if (testPath.back() != '/') testPath += '/';
+    testPath += ".dffunlock_write_test";
+    FILE* f = std::fopen(testPath.c_str(), "w");
+    if (f == nullptr)
+    {
+        if (outErr != nullptr) *outErr = std::strerror(errno);
+        return false;
+    }
+    std::fputs("ok", f);
+    std::fclose(f);
+    unlink(testPath.c_str());
+    return true;
+}
+
+static void siapkanFolderOutput()
+{
+    const char* kCands[] = {
+        "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files",
+        "/storage/emulated/0/android_unprotected/data/com.rockstargames.gtasa/files",
+        "/sdcard/android_unprotected/data/com.rockstargames.gtasa/files",
+        "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files"
+    };
+    for (int i = 0; i < 4; ++i)
+    {
+        struct stat st{};
+        std::string err;
+        if (stat(kCands[i], &st) == 0 && S_ISDIR(st.st_mode) && tesTulisFile(kCands[i], &err))
+        {
+            gWritableUnprotectedDir = kCands[i];
+            if (gWritableUnprotectedDir.back() != '/') gWritableUnprotectedDir += '/';
+            break;
+        }
+    }
+    if (gWritableUnprotectedDir.empty())
+        gWritableUnprotectedDir = gPathConfigDir;
+
+    std::string subDir = gWritableUnprotectedDir + "dff_unlock/";
+    struct stat st{};
+    if (stat(subDir.c_str(), &st) != 0)
+        mkdir(subDir.c_str(), 0775);
+
+    std::string err;
+    if (stat(subDir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && tesTulisFile(subDir, &err))
+        gPathOutDir = subDir;
+    else
+        gPathOutDir = gWritableUnprotectedDir;
+
+    char line[300];
+    std::snprintf(line, sizeof(line), "OUTPUT_DIR: %s", gPathOutDir.c_str());
+    tulisLog(line);
 }
 
 // =======================================================
@@ -622,135 +809,7 @@ static void cekSemuaSlotAML()
 }
 
 // =======================================================
-// 7. PROBE FOLDER android_unprotected (BACA/TULIS/ISI)
-// =======================================================
-static bool tesTulisFile(const std::string& dir, std::string* outErr)
-{
-    std::string testPath = dir;
-    if (testPath.empty()) return false;
-    if (testPath.back() != '/') testPath += '/';
-    testPath += ".dffunlock_write_test";
-    FILE* f = std::fopen(testPath.c_str(), "w");
-    if (f == nullptr)
-    {
-        if (outErr != nullptr) *outErr = std::strerror(errno);
-        return false;
-    }
-    std::fputs("ok", f);
-    std::fclose(f);
-    unlink(testPath.c_str());
-    return true;
-}
-
-static void probeSatuFolder(const char* label, const std::string& dir, bool bolehJadiMirror)
-{
-    struct stat st{};
-    int sr = stat(dir.c_str(), &st);
-    char line[320];
-    if (sr != 0)
-    {
-        std::snprintf(line, sizeof(line), "DIR [%s] %s -> TIDAK ADA (%s)",
-                      label, dir.c_str(), std::strerror(errno));
-        tulisRecon(line);
-        return;
-    }
-    bool isDir = S_ISDIR(st.st_mode);
-    bool canR = (access(dir.c_str(), R_OK) == 0);
-    bool canW = (access(dir.c_str(), W_OK) == 0);
-    std::string writeErr;
-    bool realWrite = isDir ? tesTulisFile(dir, &writeErr) : false;
-
-    std::snprintf(line, sizeof(line), "DIR [%s] %s -> isDir=%d R=%d W=%d realWrite=%d%s%s",
-                  label, dir.c_str(), isDir ? 1 : 0, canR ? 1 : 0, canW ? 1 : 0, realWrite ? 1 : 0,
-                  realWrite ? "" : " err=", realWrite ? "" : writeErr.c_str());
-    tulisRecon(line);
-
-    if (bolehJadiMirror && realWrite && gWritableUnprotectedDir.empty())
-    {
-        gWritableUnprotectedDir = dir;
-        if (gWritableUnprotectedDir.back() != '/') gWritableUnprotectedDir += '/';
-    }
-
-    if (isDir && canR)
-    {
-        DIR* dp = opendir(dir.c_str());
-        if (dp != nullptr)
-        {
-            std::string entries;
-            int count = 0;
-            struct dirent* de;
-            while ((de = readdir(dp)) != nullptr && count < 14)
-            {
-                if (std::strcmp(de->d_name, ".") == 0 || std::strcmp(de->d_name, "..") == 0)
-                    continue;
-                if (!entries.empty()) entries += ", ";
-                entries += de->d_name;
-                ++count;
-            }
-            closedir(dp);
-            if (!entries.empty())
-            {
-                std::snprintf(line, sizeof(line), " ISI(%d%s): %s",
-                              count, (count >= 14) ? "+" : "", entries.c_str());
-                tulisRecon(line);
-            }
-        }
-    }
-}
-
-static void jalankanProbeFolderUnprotected()
-{
-    // Cari dulu folder android_unprotected yang bisa ditulis untuk mirror recon
-    const char* kMirrorCands[] = {
-        "/storage/emulated/0/android_unprotected/data/com.rockstargames.gtasa/files",
-        "/storage/emulated/0/android_unprotected/com.rockstargames.gtasa/files",
-        "/storage/emulated/0/android_unprotected/files",
-        "/storage/emulated/0/android_unprotected"
-    };
-    for (int i = 0; i < 4; ++i)
-    {
-        std::string err;
-        struct stat st{};
-        if (stat(kMirrorCands[i], &st) == 0 && S_ISDIR(st.st_mode) && tesTulisFile(kMirrorCands[i], &err))
-        {
-            std::string p = kMirrorCands[i];
-            if (p.back() != '/') p += '/';
-            p += "DffUnlock_recon.txt";
-            gPathReconMirror = p;
-            gWritableUnprotectedDir = kMirrorCands[i];
-            if (gWritableUnprotectedDir.back() != '/') gWritableUnprotectedDir += '/';
-            break;
-        }
-    }
-
-    tulisRecon("=== DFF UNLOCK RECON v0.1 (ARM64 / AML 1.4) ===", true);
-    char head[320];
-    std::snprintf(head, sizeof(head), "AML GetConfigPath: %s", gPathConfigDir.c_str());
-    tulisRecon(head);
-    if (!gPathReconMirror.empty())
-    {
-        std::snprintf(head, sizeof(head), "MIRROR RECON : %s", gPathReconMirror.c_str());
-        tulisRecon(head);
-    }
-    tulisRecon("");
-    tulisRecon("--- [1] PROBE FOLDER & android_unprotected ---");
-
-    probeSatuFolder("AML_CONFIG", gPathConfigDir, false);
-    probeSatuFolder("UNPROT_DATA_FILES", "/storage/emulated/0/android_unprotected/data/com.rockstargames.gtasa/files", true);
-    probeSatuFolder("UNPROT_TEXDB", "/storage/emulated/0/android_unprotected/data/com.rockstargames.gtasa/files/texdb", false);
-    probeSatuFolder("UNPROT_MODELS", "/storage/emulated/0/android_unprotected/data/com.rockstargames.gtasa/files/models", false);
-    probeSatuFolder("UNPROT_MODS", "/storage/emulated/0/android_unprotected/data/com.rockstargames.gtasa/files/mods", false);
-    probeSatuFolder("UNPROT_CONFIGS", "/storage/emulated/0/android_unprotected/data/com.rockstargames.gtasa/files/configs", false);
-    probeSatuFolder("UNPROT_DATA_ROOT", "/storage/emulated/0/android_unprotected/data/com.rockstargames.gtasa", false);
-    probeSatuFolder("UNPROT_PKG_FILES", "/storage/emulated/0/android_unprotected/com.rockstargames.gtasa/files", true);
-    probeSatuFolder("UNPROT_FILES", "/storage/emulated/0/android_unprotected/files", true);
-    probeSatuFolder("UNPROT_ROOT", "/storage/emulated/0/android_unprotected", true);
-    probeSatuFolder("SDCARD_UNPROT", "/sdcard/android_unprotected/data/com.rockstargames.gtasa/files", false);
-    probeSatuFolder("ANDROID_DATA_CHECK", "/storage/emulated/0/Android/data/com.rockstargames.gtasa/files", false);
-}
-
-// =======================================================
-// 8. PEMINDAI SIMBOL ELF libGTASA.SO + RESOLVER TABEL
+// 7. RESOLUSI SIMBOL & TABEL libGTASA.SO
 // =======================================================
 static std::uintptr_t cariSimbol(void* handle, const char* nama)
 {
@@ -758,199 +817,6 @@ static std::uintptr_t cariSimbol(void* handle, const char* nama)
     std::uintptr_t addr = (aml != nullptr) ? aml->GetSym(handle, nama) : 0;
     if (addr == 0) addr = reinterpret_cast<std::uintptr_t>(dlsym(handle, nama));
     return addr;
-}
-
-static int scanElfDffCallback(struct dl_phdr_info* info, size_t, void*)
-{
-    if (info == nullptr || info->dlpi_name == nullptr) return 0;
-    if (std::strstr(info->dlpi_name, "libGTASA.so") == nullptr) return 0;
-    if (info->dlpi_phdr == nullptr || info->dlpi_phnum == 0)
-    {
-        tulisRecon("ELF_SCAN GAGAL: phdr kosong.");
-        return 1;
-    }
-
-    struct Rentang { std::uintptr_t awal; std::uintptr_t akhir; };
-    Rentang seg[16] = {};
-    int jmlSeg = 0;
-    std::uintptr_t baseAddr = static_cast<std::uintptr_t>(info->dlpi_addr);
-    std::uintptr_t dynAddr = 0;
-
-    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i)
-    {
-        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
-        std::uintptr_t s = baseAddr + static_cast<std::uintptr_t>(ph.p_vaddr);
-        if (ph.p_type == PT_LOAD && (ph.p_flags & PF_R) != 0 && jmlSeg < 16)
-            seg[jmlSeg++] = { s, s + static_cast<std::uintptr_t>(ph.p_memsz) };
-        else if (ph.p_type == PT_DYNAMIC)
-            dynAddr = s;
-    }
-
-    auto dalamRentang = [&](std::uintptr_t addr, std::size_t len) -> bool {
-        for (int i = 0; i < jmlSeg; ++i)
-            if (addr >= seg[i].awal && addr <= seg[i].akhir && len <= (seg[i].akhir - addr))
-                return true;
-        return false;
-    };
-    auto fixAddr = [&](std::uintptr_t p) -> std::uintptr_t {
-        if (p == 0) return 0;
-        if (dalamRentang(p, 1)) return p;
-        if (p <= UINTPTR_MAX - baseAddr && dalamRentang(baseAddr + p, 1)) return baseAddr + p;
-        return 0;
-    };
-
-    if (dynAddr == 0 || !dalamRentang(dynAddr, sizeof(ElfW(Dyn))))
-    {
-        tulisRecon("ELF_SCAN GAGAL: PT_DYNAMIC tidak terbaca.");
-        return 1;
-    }
-
-    std::uintptr_t symtabRaw = 0, strtabRaw = 0, hashRaw = 0, gnuHashRaw = 0;
-    std::size_t strSz = 0;
-    const ElfW(Dyn)* dyn = reinterpret_cast<const ElfW(Dyn)*>(dynAddr);
-    for (std::size_t k = 0; k < 256; ++k)
-    {
-        if (!dalamRentang(dynAddr + k * sizeof(ElfW(Dyn)), sizeof(ElfW(Dyn)))) break;
-        if (dyn[k].d_tag == DT_NULL) break;
-        switch (dyn[k].d_tag)
-        {
-            case DT_SYMTAB: symtabRaw = static_cast<std::uintptr_t>(dyn[k].d_un.d_ptr); break;
-            case DT_STRTAB: strtabRaw = static_cast<std::uintptr_t>(dyn[k].d_un.d_ptr); break;
-            case DT_STRSZ: strSz = static_cast<std::size_t>(dyn[k].d_un.d_val); break;
-            case DT_HASH: hashRaw = static_cast<std::uintptr_t>(dyn[k].d_un.d_ptr); break;
-            case DT_GNU_HASH: gnuHashRaw = static_cast<std::uintptr_t>(dyn[k].d_un.d_ptr); break;
-            default: break;
-        }
-    }
-
-    std::uintptr_t symtabAddr = fixAddr(symtabRaw);
-    std::uintptr_t strtabAddr = fixAddr(strtabRaw);
-    std::uintptr_t hashAddr = fixAddr(hashRaw);
-    std::uintptr_t gnuHashAddr = fixAddr(gnuHashRaw);
-    if (symtabAddr == 0 || strtabAddr == 0 || strSz == 0)
-    {
-        tulisRecon("ELF_SCAN GAGAL: SYMTAB/STRTAB tidak lengkap.");
-        return 1;
-    }
-
-    std::uint32_t jmlSym = 0;
-    if (hashAddr != 0 && dalamRentang(hashAddr, 8))
-    {
-        jmlSym = reinterpret_cast<const std::uint32_t*>(hashAddr)[1];
-    }
-    else if (gnuHashAddr != 0 && dalamRentang(gnuHashAddr, 16))
-    {
-        const std::uint32_t* gh = reinterpret_cast<const std::uint32_t*>(gnuHashAddr);
-        std::uint32_t nbuckets = gh[0], symoffset = gh[1], bloomSize = gh[2];
-        std::uintptr_t bucketsAddr = gnuHashAddr + 16u + static_cast<std::uintptr_t>(bloomSize) * sizeof(ElfW(Addr));
-        if (nbuckets > 0 && nbuckets < 200000u && bloomSize < 200000u &&
-            dalamRentang(bucketsAddr, static_cast<std::size_t>(nbuckets) * 4u))
-        {
-            const std::uint32_t* buckets = reinterpret_cast<const std::uint32_t*>(bucketsAddr);
-            std::uint32_t maxIdx = 0;
-            for (std::uint32_t b = 0; b < nbuckets; ++b)
-                if (buckets[b] > maxIdx) maxIdx = buckets[b];
-            if (maxIdx < symoffset) jmlSym = symoffset;
-            else
-            {
-                const std::uint32_t* chains = buckets + nbuckets;
-                while (maxIdx < 200000u)
-                {
-                    if (!dalamRentang(reinterpret_cast<std::uintptr_t>(&chains[maxIdx - symoffset]), 4u)) break;
-                    std::uint32_t h = chains[maxIdx - symoffset];
-                    ++maxIdx;
-                    if ((h & 1u) != 0u) break;
-                }
-                jmlSym = maxIdx;
-            }
-        }
-    }
-
-    char head[180];
-    std::snprintf(head, sizeof(head), "libGTASA.so base=0x%llX totalSym=%u",
-                  static_cast<unsigned long long>(baseAddr), jmlSym);
-    tulisRecon(head);
-    if (jmlSym == 0 || jmlSym > 200000u) return 1;
-
-    auto adaKata = [](const char* s, const char* const* list, int jml) -> bool {
-        for (int k = 0; k < jml; ++k)
-            if (std::strstr(s, list[k]) != nullptr) return true;
-        return false;
-    };
-
-    const char* kRwStream[] = {
-        "RwStream", "RpClumpStream", "RpGeometryStream", "RpMaterialStream",
-        "RwTextureStream", "RpClumpForAll", "RpClumpClone", "RpClumpDestroy",
-        "RpGeometry", "RpAtomic", "RwFrame", "RwOsGetFileInterface", "RwEngine"
-    };
-    const char* kModelInfo[] = {
-        "CModelInfo", "ms_modelInfoPtrs", "CVehicleModelInfo", "CBaseModelInfo",
-        "CAtomicModelInfo", "CClumpModelInfo"
-    };
-    const char* kStreamFile[] = {
-        "CStreaming", "CdStream", "CFileMgr", "OS_File", "LoadClump",
-        "LoadObjectInstance", "AddImageToList", "ms_files"
-    };
-    const char* kVisSkin[] = {
-        "RpSkin", "RpHAnim", "RpMatFX", "RpUVAnim", "CVisibilityPlugins", "SetClump"
-    };
-    const char* kLockHint[] = {
-        "Encrypt", "Decrypt", "Crypto", "Cipher", "Compress", "Decompress",
-        "Zlib", "Unlock", "Protect"
-    };
-
-    int cRw = 0, tRw = 0;
-    int cMi = 0, tMi = 0;
-    int cSf = 0, tSf = 0;
-    int cVs = 0, tVs = 0;
-    int cLk = 0, tLk = 0;
-
-    for (std::uint32_t i = 0; i < jmlSym; ++i)
-    {
-        std::uintptr_t entry = symtabAddr + static_cast<std::uintptr_t>(i) * sizeof(ElfW(Sym));
-        if (!dalamRentang(entry, sizeof(ElfW(Sym)))) break;
-        const ElfW(Sym)& sym = *reinterpret_cast<const ElfW(Sym)*>(entry);
-        if (sym.st_shndx == SHN_UNDEF || sym.st_name == 0 || sym.st_name >= strSz) continue;
-
-        std::uintptr_t strPtr = strtabAddr + static_cast<std::uintptr_t>(sym.st_name);
-        std::size_t sisa = strSz - static_cast<std::size_t>(sym.st_name);
-        std::size_t maxCek = (sisa < 256u) ? sisa : 256u;
-        if (!dalamRentang(strPtr, maxCek)) continue;
-
-        const char* nama = reinterpret_cast<const char*>(strPtr);
-        if (std::memchr(nama, '\0', maxCek) == nullptr) continue;
-        unsigned tipe = static_cast<unsigned>(sym.st_info & 0x0Fu);
-        unsigned long long val = static_cast<unsigned long long>(sym.st_value);
-
-        auto logSym = [&](const char* tag, int& c, int& t, int maxLog) {
-            ++t;
-            if (c < maxLog)
-            {
-                char buf[340];
-                std::snprintf(buf, sizeof(buf), "%s [t=%u off=0x%llX] %s", tag, tipe, val, nama);
-                tulisRecon(buf);
-                ++c;
-            }
-        };
-
-        if (adaKata(nama, kRwStream, static_cast<int>(sizeof(kRwStream) / sizeof(kRwStream[0]))))
-            logSym("RW_STREAM", cRw, tRw, 180);
-        else if (adaKata(nama, kModelInfo, static_cast<int>(sizeof(kModelInfo) / sizeof(kModelInfo[0]))))
-            logSym("MODEL_INFO", cMi, tMi, 120);
-        else if (adaKata(nama, kStreamFile, static_cast<int>(sizeof(kStreamFile) / sizeof(kStreamFile[0]))))
-            logSym("STREAM_FILE", cSf, tSf, 140);
-        else if (adaKata(nama, kVisSkin, static_cast<int>(sizeof(kVisSkin) / sizeof(kVisSkin[0]))))
-            logSym("VIS_SKIN", cVs, tVs, 100);
-        else if (adaKata(nama, kLockHint, static_cast<int>(sizeof(kLockHint) / sizeof(kLockHint[0]))))
-            logSym("LOCK_HINT", cLk, tLk, 80);
-    }
-
-    char ringkas[200];
-    std::snprintf(ringkas, sizeof(ringkas),
-                  "ELF_SCAN SELESAI: RW=%d/%d MI=%d/%d SF=%d/%d VS=%d/%d LK=%d/%d",
-                  cRw, tRw, cMi, tMi, cSf, tSf, cVs, tVs, cLk, tLk);
-    tulisRecon(ringkas);
-    return 1;
 }
 
 static bool cekPasanganModelInfoTable(std::uintptr_t tableAddr)
@@ -970,7 +836,6 @@ static bool cekPasanganModelInfoTable(std::uintptr_t tableAddr)
 
 static void resolveTabelMesin(void* handle)
 {
-    // 1) Resolve CStreaming::ms_aInfoForModel via GOT ADRP+LDR (teruji di AML 1.4 ARM64)
     gPtrStreamingInfoBase = cariSimbol(handle, "_ZN10CStreaming16ms_aInfoForModelE");
     gStreamingInfoSrc = (gPtrStreamingInfoBase != 0) ? "sym" : "none";
 
@@ -1018,7 +883,6 @@ static void resolveTabelMesin(void* handle)
         }
     }
 
-    // 2) Resolve CModelInfo::ms_modelInfoPtrs
     std::uintptr_t symMi = cariSimbol(handle, "_ZN10CModelInfo16ms_modelInfoPtrsE");
     if (symMi != 0)
     {
@@ -1038,19 +902,18 @@ static void resolveTabelMesin(void* handle)
         }
     }
 
-    // 3) Resolve CStreaming::ms_files (daftar arsip .img)
     gPtrStreamingFiles = cariSimbol(handle, "_ZN10CStreaming8ms_filesE");
 
-    char buf[220];
+    char buf[240];
     std::snprintf(buf, sizeof(buf),
                   "TABLES: streamingInfo=0x%llX (%s) | modelInfoPtrs=0x%llX (%s) | ms_files=0x%llX",
                   static_cast<unsigned long long>(gPtrStreamingInfoBase), gStreamingInfoSrc.c_str(),
                   static_cast<unsigned long long>(gPtrModelInfoPtrs), gModelInfoSrc.c_str(),
                   static_cast<unsigned long long>(gPtrStreamingFiles));
-    tulisRecon(buf);
+    tulisLog(buf);
 }
 
-static void muatSimbolDasar(void* handle)
+static void muatSimbolDasarDanExport(void* handle)
 {
     gFnFindPlayerPed = reinterpret_cast<FnFindPlayerPed>(cariSimbol(handle, "_Z13FindPlayerPedi"));
     gFnFindPlayerVehicle = reinterpret_cast<FnFindPlayerVehicle>(cariSimbol(handle, "_Z17FindPlayerVehicleib"));
@@ -1059,10 +922,25 @@ static void muatSimbolDasar(void* handle)
         cariSimbol(handle, "_ZN6CWorld18FindObjectsInRangeERK7CVectorfbPssPP7CEntitybbbbb"));
     gFnGetBoundCentre = reinterpret_cast<FnGetBoundCentre>(cariSimbol(handle, "_ZNK7CEntity14GetBoundCentreER7CVector"));
     gFnGetColModel = reinterpret_cast<FnGetColModel>(cariSimbol(handle, "_ZN7CEntity11GetColModelEv"));
-    gFnRpAnimClumpIsInit = reinterpret_cast<FnRpAnimClumpIsInit>(
-        cariSimbol(handle, "_Z29RpAnimBlendClumpIsInitializedP7RpClump"));
     gFnTouchIsDown = reinterpret_cast<FnTouchIsDown>(cariSimbol(handle, "_ZN15CTouchInterface11IsTouchDownEi"));
     gFnTouchGetPos = reinterpret_cast<FnTouchGetPos>(cariSimbol(handle, "_ZN15CTouchInterface16GetTouchPositionEi"));
+
+    gFnRwStreamOpen = reinterpret_cast<FnRwStreamOpen>(
+        cariSimbol(handle, "_Z12RwStreamOpen12RwStreamType18RwStreamAccessTypePKv"));
+    gFnRwStreamClose = reinterpret_cast<FnRwStreamClose>(
+        cariSimbol(handle, "_Z14RwStreamCloseP8RwStreamPv"));
+    gFnRwStreamInit = reinterpret_cast<FnRwStreamInit>(
+        cariSimbol(handle, "_Z19_rwStreamInitializeP8RwStreami12RwStreamType18RwStreamAccessTypePKv"));
+    gFnRpClumpStreamWrite = reinterpret_cast<FnRpClumpStreamWrite>(
+        cariSimbol(handle, "_Z18RpClumpStreamWriteP7RpClumpP8RwStream"));
+    gFnRpClumpForAllAtomics = reinterpret_cast<FnRpClumpForAllAtomics>(
+        cariSimbol(handle, "_Z20RpClumpForAllAtomicsP7RpClumpPFP8RpAtomicS2_PvES3_"));
+    gFnGetFrameNodeName = reinterpret_cast<FnGetFrameNodeName>(
+        cariSimbol(handle, "_Z16GetFrameNodeNameP7RwFrame"));
+    gFnRpAnimFrameGetName = reinterpret_cast<FnRpAnimFrameGetName>(
+        cariSimbol(handle, "_Z23RpAnimBlendFrameGetNameP7RwFrame"));
+    gFnGetPipelineID = reinterpret_cast<FnGetPipelineID>(
+        cariSimbol(handle, "_Z13GetPipelineIDP8RpAtomic"));
 
     gZtvAutomobile = cariSimbol(handle, "_ZTV11CAutomobile");
     gZtvVehicle = cariSimbol(handle, "_ZTV8CVehicle");
@@ -1075,11 +953,15 @@ static void muatSimbolDasar(void* handle)
     gZtvMonster = cariSimbol(handle, "_ZTV13CMonsterTruck");
     gZtvTrailer = cariSimbol(handle, "_ZTV8CTrailer");
     gZtvQuad = cariSimbol(handle, "_ZTV9CQuadBike");
-    gZtvPed = cariSimbol(handle, "_ZTV4CPed");
-    gZtvPlayerPed = cariSimbol(handle, "_ZTV10CPlayerPed");
-    gZtvObject = cariSimbol(handle, "_ZTV7CObject");
 
-    char buf[200];
+    if (gZtvAutomobile != 0)
+    {
+        Dl_info di{};
+        if (dladdr(reinterpret_cast<void*>(gZtvAutomobile), &di) != 0 && di.dli_fbase != nullptr)
+            gLibGtasaBase = reinterpret_cast<std::uintptr_t>(di.dli_fbase);
+    }
+
+    char buf[260];
     std::snprintf(buf, sizeof(buf),
                   "BASE_SYM ped=%d veh=%d coors=%d range=%d bc=%d col=%d touch=%d/%d",
                   gFnFindPlayerPed != nullptr, gFnFindPlayerVehicle != nullptr,
@@ -1087,10 +969,18 @@ static void muatSimbolDasar(void* handle)
                   gFnGetBoundCentre != nullptr, gFnGetColModel != nullptr,
                   gFnTouchIsDown != nullptr, gFnTouchGetPos != nullptr);
     tulisLog(buf);
+
+    std::snprintf(buf, sizeof(buf),
+                  "EXPORT_SYM clumpW=%d stOpen=%d stClose=%d stInit=%d forAtom=%d nodeName=%d animName=%d pipeId=%d",
+                  gFnRpClumpStreamWrite != nullptr, gFnRwStreamOpen != nullptr,
+                  gFnRwStreamClose != nullptr, gFnRwStreamInit != nullptr,
+                  gFnRpClumpForAllAtomics != nullptr, gFnGetFrameNodeName != nullptr,
+                  gFnRpAnimFrameGetName != nullptr, gFnGetPipelineID != nullptr);
+    tulisLog(buf);
 }
 
 // =======================================================
-// 9. DETEKSI TARGET KENDARAAN & RECON MEMORI AMAN
+// 8. DETEKSI TARGET KENDARAAN & RESOLUSI MODELINFO
 // =======================================================
 static int klasifikasiKendaraan(void* ent)
 {
@@ -1138,12 +1028,6 @@ static bool bacaPosisiEntityAman(void* ent, CVector* outPos)
             }
         }
     }
-    CVector plcPos = {};
-    if (bacaMemAman(addr + 0x08, &plcPos, sizeof(plcPos)) && apakahKoordValid(plcPos))
-    {
-        *outPos = plcPos;
-        return true;
-    }
     if (gFnGetBoundCentre != nullptr)
     {
         CVector bc = {};
@@ -1162,7 +1046,6 @@ static void* cariTargetKendaraan(int* outMode, int* outKind, float* outDist)
     if (outMode != nullptr) *outMode = 0;
     if (outKind != nullptr) *outKind = VK_NONE;
     if (outDist != nullptr) *outDist = -1.0f;
-
     if (gFnFindPlayerPed == nullptr || gFnFindPlayerPed(0) == nullptr) return nullptr;
 
     void* inVeh = (gFnFindPlayerVehicle != nullptr) ? gFnFindPlayerVehicle(0, false) : nullptr;
@@ -1196,9 +1079,7 @@ static void* cariTargetKendaraan(int* outMode, int* outKind, float* outDist)
         if (k == VK_NONE) continue;
         CVector vp = {};
         if (!bacaPosisiEntityAman(cand, &vp)) continue;
-        float dx = vp.x - cjPos.x;
-        float dy = vp.y - cjPos.y;
-        float dz = vp.z - cjPos.z;
+        float dx = vp.x - cjPos.x, dy = vp.y - cjPos.y, dz = vp.z - cjPos.z;
         float d = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (d < bestDist)
         {
@@ -1216,184 +1097,1557 @@ static void* cariTargetKendaraan(int* outMode, int* outKind, float* outDist)
     return best;
 }
 
-static void cetakStringsAsciiDariBuffer(const char* label, const unsigned char* buf, std::size_t len)
+struct InfoTargetVeh
 {
-    std::string hasil;
-    std::size_t i = 0;
-    while (i < len)
+    std::uintptr_t entAddr = 0;
+    std::uintptr_t colAddr = 0;
+    std::uint16_t modelId = 0;
+    std::uintptr_t modelInfoAddr = 0;
+    std::uintptr_t instanceClump = 0;
+    std::uintptr_t templateClump = 0;
+    std::int16_t txdIndex = -1;
+    std::string modelName;
+    std::string gameName;
+    std::uint8_t imgId = 255;
+    std::uint32_t cdPosn = 0;
+    std::uint32_t cdSize = 0;
+    std::uint8_t streamState = 255;
+};
+
+static bool cekClumpValid(std::uintptr_t clumpRaw, std::uintptr_t* outClean, std::uintptr_t* outRootFrame, bool* outHasAtomics)
+{
+    if (outClean != nullptr) *outClean = 0;
+    if (outRootFrame != nullptr) *outRootFrame = 0;
+    if (outHasAtomics != nullptr) *outHasAtomics = false;
+
+    std::uintptr_t clean = stripTbiPtr(clumpRaw);
+    if (clean <= 0x10000ULL || (clean & 7u) != 0) return false;
+
+    unsigned char hdr[0x20] = {};
+    if (!bacaMemAman(clean, hdr, sizeof(hdr))) return false;
+    if (hdr[0] != 2) return false; // rwTYPE_CLUMP = 2
+
+    std::uintptr_t parent = 0, atomNext = 0;
+    std::memcpy(&parent, hdr + 0x08, sizeof(parent));
+    std::memcpy(&atomNext, hdr + 0x10, sizeof(atomNext));
+    parent = stripTbiPtr(parent);
+    atomNext = stripTbiPtr(atomNext);
+
+    bool hasAtom = (atomNext > 0x10000ULL && atomNext != clean + 0x10);
+    if (outClean != nullptr) *outClean = clean;
+    if (outRootFrame != nullptr) *outRootFrame = parent;
+    if (outHasAtomics != nullptr) *outHasAtomics = hasAtom;
+    return true;
+}
+
+static bool validasiKandidatModelInfo(std::uint16_t id, std::uintptr_t colAddr, std::uintptr_t* outMi,
+                                      std::string* outModelName, std::string* outGameName,
+                                      std::uintptr_t* outTplClump, std::int16_t* outTxd)
+{
+    if (gPtrModelInfoPtrs == 0 || id < 400u || id >= 30000u) return false;
+    std::uintptr_t rawMi = 0;
+    if (!bacaMemAman(gPtrModelInfoPtrs + static_cast<std::uintptr_t>(id) * sizeof(void*), &rawMi, sizeof(rawMi)))
+        return false;
+    std::uintptr_t mi = stripTbiPtr(rawMi);
+    if (mi <= 0x10000ULL || (mi & 7u) != 0) return false;
+
+    unsigned char mb[0x70] = {};
+    if (!bacaMemAman(mi, mb, sizeof(mb))) return false;
+
+    std::uintptr_t vt = 0, miCol = 0, miRw = 0;
+    std::memcpy(&vt, mb + 0x00, 8);
+    std::memcpy(&miCol, mb + 0x30, 8);
+    std::memcpy(&miRw, mb + 0x40, 8);
+    vt = stripTbiPtr(vt);
+    miCol = stripTbiPtr(miCol);
+    miRw = stripTbiPtr(miRw);
+    if (vt <= 0x10000ULL) return false;
+
+    bool colCocok = (colAddr != 0 && miCol == colAddr);
+    bool rwValid = cekClumpValid(miRw, nullptr, nullptr, nullptr);
+    if (!colCocok && !rwValid) return false;
+
+    // Nama model di +0x0C..+0x20
+    std::string mname;
+    for (std::size_t i = 0x0C; i < 0x20 && mb[i] != 0; ++i)
     {
-        if (buf[i] >= 32 && buf[i] <= 126)
+        unsigned char c = mb[i];
+        if (c >= 32 && c <= 126) mname.push_back(static_cast<char>(c));
+        else { mname.clear(); break; }
+    }
+    std::string gname;
+    for (std::size_t i = 0x62; i < 0x6A && mb[i] != 0; ++i)
+    {
+        unsigned char c = mb[i];
+        if (c >= 32 && c <= 126) gname.push_back(static_cast<char>(c));
+        else break;
+    }
+    std::int16_t txdIdx = -1;
+    std::memcpy(&txdIdx, mb + 0x24, 2);
+
+    if (outMi != nullptr) *outMi = mi;
+    if (outModelName != nullptr) *outModelName = mname;
+    if (outGameName != nullptr) *outGameName = gname;
+    if (outTplClump != nullptr) *outTplClump = miRw;
+    if (outTxd != nullptr) *outTxd = txdIdx;
+    return true;
+}
+
+static InfoTargetVeh kumpulkanInfoTarget(void* ent)
+{
+    InfoTargetVeh info;
+    if (ent == nullptr) return info;
+
+    info.entAddr = stripTbiPtr(reinterpret_cast<std::uintptr_t>(ent));
+    if (gFnGetColModel != nullptr)
+        info.colAddr = stripTbiPtr(reinterpret_cast<std::uintptr_t>(gFnGetColModel(ent)));
+
+    std::uintptr_t rwRaw = 0;
+    if (bacaMemAman(info.entAddr + 0x20, &rwRaw, sizeof(rwRaw)))
+        info.instanceClump = stripTbiPtr(rwRaw);
+
+    // Offset terkonfirmasi dari RECON #1: CEntity::m_nModelIndex = ent+0x32 (kompatibel limit adjuster > 611)
+    std::uint16_t idDirect = 0;
+    bool ketemu = false;
+    if (bacaMemAman(info.entAddr + 0x32, &idDirect, sizeof(idDirect)))
+    {
+        ketemu = validasiKandidatModelInfo(idDirect, info.colAddr, &info.modelInfoAddr,
+                                           &info.modelName, &info.gameName, &info.templateClump, &info.txdIndex);
+        if (ketemu) info.modelId = idDirect;
+    }
+
+    // Fallback scan ent+0x24..0x54 jika ent+0x32 belum cocok
+    if (!ketemu)
+    {
+        unsigned char eb[0x60] = {};
+        if (bacaMemAman(info.entAddr, eb, sizeof(eb)))
         {
-            std::size_t start = i;
-            while (i < len && buf[i] >= 32 && buf[i] <= 126) ++i;
-            if (i - start >= 3 && i - start <= 24)
+            for (std::size_t off = 0x24; off + 2 <= 0x54; off += 2)
             {
-                if (!hasil.empty()) hasil += " | ";
-                hasil.append(reinterpret_cast<const char*>(buf + start), i - start);
+                std::uint16_t cand = 0;
+                std::memcpy(&cand, eb + off, 2);
+                if (validasiKandidatModelInfo(cand, info.colAddr, &info.modelInfoAddr,
+                                              &info.modelName, &info.gameName, &info.templateClump, &info.txdIndex))
+                {
+                    info.modelId = cand;
+                    ketemu = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (ketemu && gPtrStreamingInfoBase != 0)
+    {
+        unsigned char si[20] = {};
+        if (bacaMemAman(gPtrStreamingInfoBase + static_cast<std::uintptr_t>(info.modelId) * 20u, si, 20))
+        {
+            info.imgId = si[7];
+            std::memcpy(&info.cdPosn, si + 8, 4);
+            std::memcpy(&info.cdSize, si + 12, 4);
+            info.streamState = si[16];
+        }
+    }
+    return info;
+}
+
+// =======================================================
+// 9. SIGNAL-SAFE RpClumpStreamWrite (rwSTREAMCUSTOM + mmap)
+// =======================================================
+struct MemStreamState
+{
+    unsigned char* data = nullptr;
+    std::size_t cap = 0;
+    std::size_t pos = 0;
+    bool overflow = false;
+};
+
+static std::int32_t memStreamClose(void*) { return 1; }
+static std::uint32_t memStreamRead(void*, void*, std::uint32_t) { return 0; }
+
+static std::int32_t memStreamWrite(void* user, const void* buf, std::uint32_t len)
+{
+    MemStreamState* st = static_cast<MemStreamState*>(user);
+    if (st == nullptr || st->data == nullptr || buf == nullptr) return 0;
+    if (len == 0) return 1;
+    if (static_cast<std::size_t>(len) > st->cap - st->pos)
+    {
+        st->overflow = true;
+        return 0;
+    }
+    std::memcpy(st->data + st->pos, buf, len);
+    st->pos += len;
+    return 1;
+}
+
+static std::int32_t memStreamSkip(void* user, std::uint32_t offset)
+{
+    MemStreamState* st = static_cast<MemStreamState*>(user);
+    if (st == nullptr || st->data == nullptr) return 0;
+    if (static_cast<std::size_t>(offset) > st->cap - st->pos)
+    {
+        st->overflow = true;
+        return 0;
+    }
+    std::memset(st->data + st->pos, 0, offset);
+    st->pos += offset;
+    return 1;
+}
+
+static sigjmp_buf sGuardEnv;
+static volatile sig_atomic_t sGuardAktif = 0;
+static volatile sig_atomic_t sGuardSigNum = 0;
+static volatile std::uintptr_t sGuardFaultAddr = 0;
+static pthread_t sGuardTid{};
+static struct sigaction sOldSegv{};
+static struct sigaction sOldBus{};
+
+static void guardSigHandler(int sig, siginfo_t* info, void* ctx)
+{
+    if (sGuardAktif && pthread_equal(pthread_self(), sGuardTid))
+    {
+        sGuardAktif = 0;
+        sGuardSigNum = sig;
+        sGuardFaultAddr = (info != nullptr) ? reinterpret_cast<std::uintptr_t>(info->si_addr) : 0;
+        siglongjmp(sGuardEnv, 1);
+    }
+    const struct sigaction& old = (sig == SIGBUS) ? sOldBus : sOldSegv;
+    if ((old.sa_flags & SA_SIGINFO) != 0 && old.sa_sigaction != nullptr)
+        old.sa_sigaction(sig, info, ctx);
+    else if (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN && old.sa_handler != nullptr)
+        old.sa_handler(sig);
+    else
+    {
+        sigaction(sig, &old, nullptr);
+        raise(sig);
+    }
+}
+
+static void pasangGuardSinyal()
+{
+    sGuardSigNum = 0;
+    sGuardFaultAddr = 0;
+    sGuardTid = pthread_self();
+
+    struct sigaction sa{};
+    sa.sa_sigaction = guardSigHandler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &sOldSegv);
+    sigaction(SIGBUS, &sa, &sOldBus);
+    sGuardAktif = 1;
+}
+
+static void lepasGuardSinyal()
+{
+    sGuardAktif = 0;
+    sigaction(SIGSEGV, &sOldSegv, nullptr);
+    sigaction(SIGBUS, &sOldBus, nullptr);
+}
+
+static void* cbHitungAtomic(void* atomic, void* data)
+{
+    int* count = static_cast<int*>(data);
+    if (count != nullptr && *count < 512)
+        ++(*count);
+    return atomic;
+}
+
+static int hitungAtomicAman(std::uintptr_t clumpClean, bool* outFault)
+{
+    if (outFault != nullptr) *outFault = false;
+    if (gFnRpClumpForAllAtomics == nullptr || clumpClean == 0) return -1;
+    int count = 0;
+    pasangGuardSinyal();
+    if (sigsetjmp(sGuardEnv, 1) == 0)
+    {
+        gFnRpClumpForAllAtomics(reinterpret_cast<void*>(clumpClean), cbHitungAtomic, &count);
+        lepasGuardSinyal();
+        return count;
+    }
+    lepasGuardSinyal();
+    if (outFault != nullptr) *outFault = true;
+    return -1;
+}
+
+// Kumpulkan nama RwFrame dalam urutan BFS (cocok dengan _rwFrameListInitialize RW 3.6)
+static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
+                                  std::vector<std::string>* outNames,
+                                  std::vector<std::int32_t>* outParents)
+{
+    if (outNames == nullptr || outParents == nullptr) return false;
+    outNames->clear();
+    outParents->clear();
+    if (rootFrameClean <= 0x10000ULL || (gFnGetFrameNodeName == nullptr && gFnRpAnimFrameGetName == nullptr))
+        return false;
+
+    // Verifikasi struktur RwFrame 64-bit: +0x00 type==0, +0xB0 child, +0xB8 next, +0xC0 root
+    unsigned char fbuf[0xC8] = {};
+    if (!bacaMemAman(rootFrameClean, fbuf, sizeof(fbuf))) return false;
+    if (fbuf[0] != 0) return false; // rwFRAME = 0
+    std::uintptr_t rootCheck = 0;
+    std::memcpy(&rootCheck, fbuf + 0xC0, 8);
+    rootCheck = stripTbiPtr(rootCheck);
+    if (rootCheck != rootFrameClean) return false;
+
+    std::vector<std::uintptr_t> queue;
+    queue.push_back(rootFrameClean);
+    outParents->push_back(-1);
+
+    for (std::size_t i = 0; i < queue.size() && queue.size() < 512; ++i)
+    {
+        std::uintptr_t cur = queue[i];
+        unsigned char cb[0xC8] = {};
+        if (!bacaMemAman(cur, cb, sizeof(cb)) || cb[0] != 0) return false;
+        std::uintptr_t childRaw = 0, curRoot = 0;
+        std::memcpy(&childRaw, cb + 0xB0, 8);
+        std::memcpy(&curRoot, cb + 0xC0, 8);
+        if (stripTbiPtr(curRoot) != rootFrameClean) return false;
+
+        std::uintptr_t child = stripTbiPtr(childRaw);
+        int sibGuard = 0;
+        while (child > 0x10000ULL && sibGuard++ < 128 && queue.size() < 512)
+        {
+            unsigned char sb[0xC8] = {};
+            if (!bacaMemAman(child, sb, sizeof(sb)) || sb[0] != 0) return false;
+            std::uintptr_t sRoot = 0, sNext = 0;
+            std::memcpy(&sRoot, sb + 0xC0, 8);
+            std::memcpy(&sNext, sb + 0xB8, 8);
+            if (stripTbiPtr(sRoot) != rootFrameClean) return false;
+
+            // Cegah loop
+            bool sudah = false;
+            for (std::size_t q = 0; q < queue.size(); ++q)
+                if (queue[q] == child) { sudah = true; break; }
+            if (sudah) return false;
+
+            queue.push_back(child);
+            outParents->push_back(static_cast<std::int32_t>(i));
+            child = stripTbiPtr(sNext);
+        }
+    }
+
+    outNames->reserve(queue.size());
+    for (std::size_t i = 0; i < queue.size(); ++i)
+    {
+        const char* pName = nullptr;
+        pasangGuardSinyal();
+        if (sigsetjmp(sGuardEnv, 1) == 0)
+        {
+            if (gFnGetFrameNodeName != nullptr)
+                pName = gFnGetFrameNodeName(reinterpret_cast<void*>(queue[i]));
+            if ((pName == nullptr || stripTbiPtr(reinterpret_cast<std::uintptr_t>(pName)) <= 0x10000ULL) &&
+                gFnRpAnimFrameGetName != nullptr)
+            {
+                pName = gFnRpAnimFrameGetName(reinterpret_cast<void*>(queue[i]));
+            }
+            lepasGuardSinyal();
+        }
+        else
+        {
+            lepasGuardSinyal();
+            pName = nullptr;
+        }
+        std::string s;
+        if (pName != nullptr)
+            bacaCStrAman(reinterpret_cast<std::uintptr_t>(pName), &s, 48);
+        // Bersihkan karakter non-printable
+        std::string clean;
+        for (std::size_t k = 0; k < s.size(); ++k)
+        {
+            unsigned char c = static_cast<unsigned char>(s[k]);
+            if (c >= 32 && c <= 126) clean.push_back(static_cast<char>(c));
+        }
+        outNames->push_back(clean);
+    }
+    return !outNames->empty();
+}
+
+static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
+                                         std::vector<std::uint8_t>* outRaw,
+                                         std::string* outErr)
+{
+    if (outRaw == nullptr) return false;
+    outRaw->clear();
+
+    if (gFnRpClumpStreamWrite == nullptr)
+    {
+        if (outErr != nullptr) *outErr = "RpClumpStreamWrite tidak ditemukan.";
+        return false;
+    }
+    if (gFnRwStreamOpen == nullptr && gFnRwStreamInit == nullptr)
+    {
+        if (outErr != nullptr) *outErr = "RwStreamOpen/_rwStreamInitialize tidak ditemukan.";
+        return false;
+    }
+
+    constexpr std::size_t kMaxRawBytes = 32u * 1024u * 1024u;
+    void* mapped = mmap(nullptr, kMaxRawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED)
+    {
+        if (outErr != nullptr) *outErr = "mmap buffer gagal.";
+        return false;
+    }
+
+    MemStreamState st{};
+    st.data = static_cast<unsigned char*>(mapped);
+    st.cap = kMaxRawBytes;
+    st.pos = 0;
+    st.overflow = false;
+
+    RwStreamCustom custom{};
+    custom.sfnclose = memStreamClose;
+    custom.sfnread = memStreamRead;
+    custom.sfnwrite = memStreamWrite;
+    custom.sfnskip = memStreamSkip;
+    custom.data = &st;
+
+    unsigned char localStreamBuf[192] = {};
+    void* stream = nullptr;
+    bool ownedByRw = false;
+
+    if (gFnRwStreamOpen != nullptr && gFnRwStreamClose != nullptr)
+    {
+        stream = gFnRwStreamOpen(rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
+        ownedByRw = (stream != nullptr);
+    }
+    else if (gFnRwStreamInit != nullptr)
+    {
+        // rwOwned=0 -> tidak membocorkan slot freelist jika RwStreamClose tidak ter-export
+        stream = gFnRwStreamInit(localStreamBuf, 0, rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
+        ownedByRw = false;
+    }
+    else if (gFnRwStreamOpen != nullptr)
+    {
+        stream = gFnRwStreamOpen(rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
+        ownedByRw = false;
+    }
+
+    if (stream == nullptr)
+    {
+        munmap(mapped, kMaxRawBytes);
+        if (outErr != nullptr) *outErr = "Gagal membuka rwSTREAMCUSTOM.";
+        return false;
+    }
+
+    void* writeRet = nullptr;
+    bool faulted = false;
+    pasangGuardSinyal();
+    if (sigsetjmp(sGuardEnv, 1) == 0)
+    {
+        writeRet = gFnRpClumpStreamWrite(reinterpret_cast<void*>(clumpClean), stream);
+        lepasGuardSinyal();
+    }
+    else
+    {
+        lepasGuardSinyal();
+        faulted = true;
+    }
+
+    if (ownedByRw && gFnRwStreamClose != nullptr)
+    {
+        pasangGuardSinyal();
+        if (sigsetjmp(sGuardEnv, 1) == 0)
+        {
+            gFnRwStreamClose(stream, nullptr);
+            lepasGuardSinyal();
+        }
+        else
+        {
+            lepasGuardSinyal();
+        }
+    }
+
+    if (faulted)
+    {
+        char tmp[128];
+        std::snprintf(tmp, sizeof(tmp), "SIG=%d saat RpClumpStreamWrite (fault=0x%llX, tertulis=%zuB)",
+                      static_cast<int>(sGuardSigNum),
+                      static_cast<unsigned long long>(sGuardFaultAddr), st.pos);
+        if (outErr != nullptr) *outErr = tmp;
+        munmap(mapped, kMaxRawBytes);
+        return false;
+    }
+
+    if (st.overflow)
+    {
+        if (outErr != nullptr) *outErr = "Ukuran DFF melebihi batas buffer 32 MB.";
+        munmap(mapped, kMaxRawBytes);
+        return false;
+    }
+
+    if (writeRet == nullptr || st.pos < 12)
+    {
+        char tmp[128];
+        std::snprintf(tmp, sizeof(tmp), "RpClumpStreamWrite gagal (ret=%p, tertulis=%zuB).", writeRet, st.pos);
+        if (outErr != nullptr) *outErr = tmp;
+        munmap(mapped, kMaxRawBytes);
+        return false;
+    }
+
+    outRaw->assign(st.data, st.data + st.pos);
+    munmap(mapped, kMaxRawBytes);
+    return true;
+}
+
+// =======================================================
+// 10. RENDERWARE DFF SANITIZER & UNLOCKER (RW 3.6 / 0x1803FFFF)
+// =======================================================
+static constexpr std::uint32_t kRwVerGtasaPc   = 0x1803FFFFu;
+static constexpr std::uint32_t RWID_STRUCT     = 0x0001u;
+static constexpr std::uint32_t RWID_STRING     = 0x0002u;
+static constexpr std::uint32_t RWID_EXTENSION  = 0x0003u;
+static constexpr std::uint32_t RWID_CAMERA     = 0x0005u;
+static constexpr std::uint32_t RWID_TEXTURE    = 0x0006u;
+static constexpr std::uint32_t RWID_MATERIAL   = 0x0007u;
+static constexpr std::uint32_t RWID_MATLIST    = 0x0008u;
+static constexpr std::uint32_t RWID_FRAMELIST  = 0x000Eu;
+static constexpr std::uint32_t RWID_GEOMETRY   = 0x000Fu;
+static constexpr std::uint32_t RWID_CLUMP      = 0x0010u;
+static constexpr std::uint32_t RWID_LIGHT      = 0x0012u;
+static constexpr std::uint32_t RWID_ATOMIC     = 0x0014u;
+static constexpr std::uint32_t RWID_GEOMLIST   = 0x001Au;
+static constexpr std::uint32_t RWID_RIGHTTORENDER = 0x001Fu;
+static constexpr std::uint32_t RWID_SKIN       = 0x0116u;
+static constexpr std::uint32_t RWID_HANIM      = 0x011Eu;
+static constexpr std::uint32_t RWID_USERDATA   = 0x011Fu;
+static constexpr std::uint32_t RWID_MATFX      = 0x0120u;
+static constexpr std::uint32_t RWID_ANISOT     = 0x0127u;
+static constexpr std::uint32_t RWID_NORMALMAP  = 0x0134u;
+static constexpr std::uint32_t RWID_UVANIM     = 0x0135u;
+static constexpr std::uint32_t RWID_BINMESH    = 0x050Eu;
+static constexpr std::uint32_t RWID_NATIVEDATA = 0x0510u;
+static constexpr std::uint32_t RWID_RS_PIPE    = 0x0253F2F3u;
+static constexpr std::uint32_t RWID_RS_BREAK   = 0x0253F2F5u;
+static constexpr std::uint32_t RWID_RS_SPEC    = 0x0253F2F6u;
+static constexpr std::uint32_t RWID_RS_2DFX    = 0x0253F2F8u;
+static constexpr std::uint32_t RWID_RS_EXTRAVC = 0x0253F2F9u;
+static constexpr std::uint32_t RWID_RS_COL     = 0x0253F2FAu;
+static constexpr std::uint32_t RWID_RS_REFL    = 0x0253F2FCu;
+static constexpr std::uint32_t RWID_RS_MESHEXT = 0x0253F2FDu;
+static constexpr std::uint32_t RWID_RS_NODENAME = 0x0253F2FEu;
+
+enum ExtCtx { EXT_CLUMP, EXT_FRAME, EXT_GEOM, EXT_MAT, EXT_TEX, EXT_ATOMIC, EXT_OTHER };
+
+struct GeomInfoStat
+{
+    std::uint32_t format = 0;
+    std::uint32_t numTris = 0;
+    std::uint32_t numVerts = 0;
+    std::uint32_t numMorphs = 0;
+    std::uint32_t numUVs = 0;
+    bool isNative = false;
+    bool hasBinMesh = false;
+    bool wasStrip = false;
+    std::uint32_t binMeshCount = 0;
+    std::uint32_t clampedIndices = 0;
+    std::uint32_t degenRemoved = 0;
+};
+
+struct SanitizeStats
+{
+    std::uint32_t numFrames = 0;
+    std::uint32_t nodeNamesKept = 0;
+    std::uint32_t nodeNamesInjected = 0;
+    std::uint32_t numAtomics = 0;
+    std::uint32_t numMaterials = 0;
+    std::uint32_t nativeGeomCount = 0;
+    std::uint32_t binMeshConverted = 0;
+    std::uint32_t degenTrisRemoved = 0;
+    std::uint32_t strippedExtChunks = 0;
+    std::uint32_t fixedNanFloats = 0;
+    std::uint32_t clampedTriIndices = 0;
+    std::uint32_t versionRestamped = 0;
+    std::vector<GeomInfoStat> geoms;
+    std::vector<std::string> frameNames;
+    std::vector<std::string> texNames;
+    std::vector<std::string> strippedLog;
+    std::vector<std::string> warnings;
+};
+
+static inline std::uint32_t rdU32(const std::uint8_t* p)
+{
+    std::uint32_t v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+static inline std::int32_t rdI32(const std::uint8_t* p)
+{
+    std::int32_t v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+static inline std::uint16_t rdU16(const std::uint8_t* p)
+{
+    std::uint16_t v = 0;
+    std::memcpy(&v, p, 2);
+    return v;
+}
+
+static inline float rdF32(const std::uint8_t* p)
+{
+    float v = 0.0f;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+static inline void wrU32(std::vector<std::uint8_t>& out, std::uint32_t v)
+{
+    const std::uint8_t* p = reinterpret_cast<const std::uint8_t*>(&v);
+    out.insert(out.end(), p, p + 4);
+}
+
+static inline void putU32(std::uint8_t* p, std::uint32_t v)
+{
+    std::memcpy(p, &v, 4);
+}
+
+static inline void putU16(std::uint8_t* p, std::uint16_t v)
+{
+    std::memcpy(p, &v, 2);
+}
+
+static inline void putF32(std::uint8_t* p, float v)
+{
+    std::memcpy(p, &v, 4);
+}
+
+static inline void emitChunk(std::vector<std::uint8_t>& out, std::uint32_t type,
+                             std::uint32_t origVer, const std::uint8_t* payload,
+                             std::size_t len, SanitizeStats& st)
+{
+    std::uint32_t ver = gCfg.stampRwVersion ? kRwVerGtasaPc : origVer;
+    if (gCfg.stampRwVersion && origVer != kRwVerGtasaPc) ++st.versionRestamped;
+    wrU32(out, type);
+    wrU32(out, static_cast<std::uint32_t>(len));
+    wrU32(out, ver);
+    if (len > 0 && payload != nullptr)
+        out.insert(out.end(), payload, payload + len);
+}
+
+static inline void emitChunkVec(std::vector<std::uint8_t>& out, std::uint32_t type,
+                                std::uint32_t origVer, const std::vector<std::uint8_t>& payload,
+                                SanitizeStats& st)
+{
+    emitChunk(out, type, origVer, payload.empty() ? nullptr : payload.data(), payload.size(), st);
+}
+
+static std::string bersihkanAsciiStringChunk(const std::uint8_t* data, std::size_t len, std::vector<std::uint8_t>* outPadded)
+{
+    std::string s;
+    for (std::size_t i = 0; i < len && data[i] != 0; ++i)
+    {
+        unsigned char c = data[i];
+        if (c >= 32 && c <= 126) s.push_back(static_cast<char>(c));
+    }
+    if (outPadded != nullptr)
+    {
+        std::size_t padded = (s.size() + 1u + 3u) & ~static_cast<std::size_t>(3u);
+        outPadded->assign(padded, 0);
+        if (!s.empty()) std::memcpy(outPadded->data(), s.data(), s.size());
+    }
+    return s;
+}
+
+static bool apakahExtDiizinkan(ExtCtx ctx, std::uint32_t type, std::size_t len, bool geomIsNative)
+{
+    switch (type)
+    {
+        case RWID_RS_NODENAME: return (ctx == EXT_FRAME && len <= 256);
+        case RWID_HANIM:       return (ctx == EXT_FRAME || ctx == EXT_ATOMIC);
+        case RWID_RS_COL:      return (ctx == EXT_CLUMP || ctx == EXT_FRAME);
+        case RWID_BINMESH:     return (ctx == EXT_GEOM && len >= 12);
+        case RWID_NATIVEDATA:  return (ctx == EXT_GEOM && geomIsNative);
+        case RWID_SKIN:        return (ctx == EXT_GEOM);
+        case RWID_RS_EXTRAVC:  return (ctx == EXT_GEOM && len >= 4);
+        case RWID_RS_MESHEXT:  return (ctx == EXT_GEOM);
+        case RWID_RS_BREAK:    return (ctx == EXT_GEOM);
+        case RWID_RS_2DFX:     return (ctx == EXT_GEOM || ctx == EXT_CLUMP);
+        case RWID_MATFX:       return (ctx == EXT_MAT || ctx == EXT_ATOMIC);
+        case RWID_UVANIM:      return (ctx == EXT_MAT);
+        case RWID_RS_SPEC:     return (ctx == EXT_MAT && len == 28);
+        case RWID_RS_REFL:     return (ctx == EXT_MAT && len == 24);
+        case RWID_ANISOT:      return (ctx == EXT_TEX && len == 4);
+        case RWID_NORMALMAP:   return (ctx == EXT_MAT);
+        case RWID_USERDATA:    return (ctx == EXT_GEOM || ctx == EXT_FRAME || ctx == EXT_MAT);
+        case RWID_RIGHTTORENDER: return (ctx == EXT_ATOMIC && len == 8);
+        case RWID_RS_PIPE:     return (ctx == EXT_ATOMIC && len == 4);
+        default:               return false;
+    }
+}
+
+static bool konversiBinMesh(const std::uint8_t* data, std::size_t len,
+                            std::uint32_t numVerts, std::vector<std::uint8_t>* out,
+                            GeomInfoStat* gs, SanitizeStats& st)
+{
+    if (len < 12 || out == nullptr) return false;
+    std::uint32_t flags = rdU32(data + 0);
+    std::uint32_t numMeshes = rdU32(data + 4);
+    if (numMeshes > 4096u) return false;
+
+    bool isStrip = (flags == 1u);
+    if (gs != nullptr)
+    {
+        gs->hasBinMesh = true;
+        gs->wasStrip = isStrip;
+        gs->binMeshCount = numMeshes;
+    }
+
+    struct MeshOut { std::uint32_t matIdx; std::vector<std::uint32_t> idx; };
+    std::vector<MeshOut> meshes;
+    meshes.reserve(numMeshes);
+
+    std::size_t off = 12;
+    std::uint32_t totalOut = 0;
+    for (std::uint32_t m = 0; m < numMeshes; ++m)
+    {
+        if (off + 8 > len) return false;
+        std::uint32_t nIdx = rdU32(data + off);
+        std::uint32_t matIdx = rdU32(data + off + 4);
+        off += 8;
+        if (nIdx > (len - off) / 4u) return false;
+
+        std::vector<std::uint32_t> src(nIdx);
+        for (std::uint32_t k = 0; k < nIdx; ++k)
+        {
+            std::uint32_t vi = rdU32(data + off + k * 4u);
+            if (numVerts > 0 && vi >= numVerts) vi = 0;
+            src[k] = vi;
+        }
+        off += static_cast<std::size_t>(nIdx) * 4u;
+
+        MeshOut mo;
+        mo.matIdx = matIdx;
+
+        if (isStrip && gCfg.binMeshTriList)
+        {
+            if (nIdx >= 3)
+            {
+                mo.idx.reserve((nIdx - 2) * 3);
+                for (std::uint32_t k = 0; k + 2 < nIdx; ++k)
+                {
+                    std::uint32_t a = src[k], b = src[k + 1], c = src[k + 2];
+                    if (a == b || b == c || a == c)
+                    {
+                        ++st.degenTrisRemoved;
+                        if (gs != nullptr) ++gs->degenRemoved;
+                        continue;
+                    }
+                    if ((k & 1u) == 0u)
+                    {
+                        mo.idx.push_back(a); mo.idx.push_back(b); mo.idx.push_back(c);
+                    }
+                    else
+                    {
+                        mo.idx.push_back(a); mo.idx.push_back(c); mo.idx.push_back(b);
+                    }
+                }
+            }
+        }
+        else if (!isStrip && gCfg.binMeshTriList)
+        {
+            std::uint32_t triCount = nIdx / 3u;
+            mo.idx.reserve(triCount * 3u);
+            for (std::uint32_t t = 0; t < triCount; ++t)
+            {
+                std::uint32_t a = src[t * 3u], b = src[t * 3u + 1u], c = src[t * 3u + 2u];
+                if (a == b || b == c || a == c)
+                {
+                    ++st.degenTrisRemoved;
+                    if (gs != nullptr) ++gs->degenRemoved;
+                    continue;
+                }
+                mo.idx.push_back(a); mo.idx.push_back(b); mo.idx.push_back(c);
             }
         }
         else
         {
-            ++i;
+            mo.idx = src;
+        }
+        totalOut += static_cast<std::uint32_t>(mo.idx.size());
+        meshes.push_back(mo);
+    }
+
+    if (isStrip && gCfg.binMeshTriList) ++st.binMeshConverted;
+
+    std::uint32_t outFlags = gCfg.binMeshTriList ? 0u : flags;
+    out->clear();
+    out->reserve(12u + meshes.size() * 8u + totalOut * 4u);
+    wrU32(*out, outFlags);
+    wrU32(*out, static_cast<std::uint32_t>(meshes.size()));
+    wrU32(*out, totalOut);
+    for (std::size_t m = 0; m < meshes.size(); ++m)
+    {
+        wrU32(*out, static_cast<std::uint32_t>(meshes[m].idx.size()));
+        wrU32(*out, meshes[m].matIdx);
+        for (std::size_t k = 0; k < meshes[m].idx.size(); ++k)
+            wrU32(*out, meshes[m].idx[k]);
+    }
+    return true;
+}
+
+static std::vector<std::uint8_t> sanitizeExtension(const std::uint8_t* data, std::size_t len,
+                                                   ExtCtx ctx, bool geomIsNative, std::uint32_t numVerts,
+                                                   GeomInfoStat* gs, bool* outSawNodeName,
+                                                   std::string* outNodeName, SanitizeStats& st)
+{
+    if (outSawNodeName != nullptr) *outSawNodeName = false;
+    std::vector<std::uint8_t> out;
+    std::size_t off = 0;
+    while (off + 12 <= len)
+    {
+        std::uint32_t cType = rdU32(data + off);
+        std::uint32_t cLen = rdU32(data + off + 4);
+        std::uint32_t cVer = rdU32(data + off + 8);
+        off += 12;
+        if (cLen > len - off)
+        {
+            char w[128];
+            std::snprintf(w, sizeof(w), "Sub-chunk EXT terpotong: id=0x%08X len=%u", cType, cLen);
+            st.warnings.push_back(w);
+            break;
+        }
+        const std::uint8_t* sub = data + off;
+        off += cLen;
+
+        if (gCfg.stripJunkExt && !apakahExtDiizinkan(ctx, cType, cLen, geomIsNative))
+        {
+            ++st.strippedExtChunks;
+            if (st.strippedLog.size() < 40)
+            {
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "0x%08X (%uB, ctx=%d)", cType, cLen, static_cast<int>(ctx));
+                st.strippedLog.push_back(msg);
+            }
+            continue;
+        }
+
+        if (cType == RWID_RS_NODENAME)
+        {
+            std::string nm;
+            for (std::size_t i = 0; i < cLen && sub[i] != 0; ++i)
+            {
+                unsigned char c = sub[i];
+                if (c >= 32 && c <= 126) nm.push_back(static_cast<char>(c));
+            }
+            if (outSawNodeName != nullptr) *outSawNodeName = true;
+            if (outNodeName != nullptr) *outNodeName = nm;
+            ++st.nodeNamesKept;
+            emitChunk(out, cType, cVer, reinterpret_cast<const std::uint8_t*>(nm.c_str()), nm.size(), st);
+        }
+        else if (cType == RWID_BINMESH)
+        {
+            std::vector<std::uint8_t> conv;
+            if (konversiBinMesh(sub, cLen, numVerts, &conv, gs, st))
+                emitChunkVec(out, cType, cVer, conv, st);
+            else
+                emitChunk(out, cType, cVer, sub, cLen, st);
+        }
+        else
+        {
+            emitChunk(out, cType, cVer, sub, cLen, st);
         }
     }
-    if (!hasil.empty())
+    return out;
+}
+
+static std::vector<std::uint8_t> sanitizeTexture(const std::uint8_t* data, std::size_t len, SanitizeStats& st)
+{
+    std::vector<std::uint8_t> out;
+    std::size_t off = 0;
+    int strIdx = 0;
+    while (off + 12 <= len)
     {
-        char line[280];
-        std::snprintf(line, sizeof(line), " %s: %s", label, hasil.c_str());
-        tulisRecon(line);
+        std::uint32_t cType = rdU32(data + off);
+        std::uint32_t cLen = rdU32(data + off + 4);
+        std::uint32_t cVer = rdU32(data + off + 8);
+        off += 12;
+        if (cLen > len - off) break;
+        const std::uint8_t* sub = data + off;
+        off += cLen;
+
+        if (cType == RWID_STRING)
+        {
+            std::vector<std::uint8_t> padded;
+            std::string nm = bersihkanAsciiStringChunk(sub, cLen, &padded);
+            if (strIdx == 0 && !nm.empty() && st.texNames.size() < 128)
+            {
+                bool dup = false;
+                for (std::size_t i = 0; i < st.texNames.size(); ++i)
+                    if (st.texNames[i] == nm) { dup = true; break; }
+                if (!dup) st.texNames.push_back(nm);
+            }
+            ++strIdx;
+            emitChunkVec(out, cType, cVer, padded, st);
+        }
+        else if (cType == RWID_EXTENSION)
+        {
+            std::vector<std::uint8_t> ext = sanitizeExtension(sub, cLen, EXT_TEX, false, 0, nullptr, nullptr, nullptr, st);
+            emitChunkVec(out, cType, cVer, ext, st);
+        }
+        else
+        {
+            emitChunk(out, cType, cVer, sub, cLen, st);
+        }
+    }
+    return out;
+}
+
+static std::vector<std::uint8_t> sanitizeMaterial(const std::uint8_t* data, std::size_t len, SanitizeStats& st)
+{
+    std::vector<std::uint8_t> out;
+    std::size_t structChunkPos = static_cast<std::size_t>(-1);
+    std::uint32_t structLen = 0;
+    bool hasTex = false;
+
+    std::size_t off = 0;
+    while (off + 12 <= len)
+    {
+        std::uint32_t cType = rdU32(data + off);
+        std::uint32_t cLen = rdU32(data + off + 4);
+        std::uint32_t cVer = rdU32(data + off + 8);
+        off += 12;
+        if (cLen > len - off) break;
+        const std::uint8_t* sub = data + off;
+        off += cLen;
+
+        if (cType == RWID_STRUCT)
+        {
+            structChunkPos = out.size();
+            structLen = cLen;
+            std::vector<std::uint8_t> sb(sub, sub + cLen);
+            if (sb.size() == 28)
+            {
+                for (std::size_t fo : { 16u, 20u, 24u })
+                {
+                    float f = rdF32(sb.data() + fo);
+                    if (!std::isfinite(f))
+                    {
+                        putF32(sb.data() + fo, 1.0f);
+                        ++st.fixedNanFloats;
+                    }
+                }
+            }
+            emitChunkVec(out, cType, cVer, sb, st);
+        }
+        else if (cType == RWID_TEXTURE)
+        {
+            hasTex = true;
+            std::vector<std::uint8_t> tx = sanitizeTexture(sub, cLen, st);
+            emitChunkVec(out, cType, cVer, tx, st);
+        }
+        else if (cType == RWID_EXTENSION)
+        {
+            std::vector<std::uint8_t> ext = sanitizeExtension(sub, cLen, EXT_MAT, false, 0, nullptr, nullptr, nullptr, st);
+            emitChunkVec(out, cType, cVer, ext, st);
+        }
+        else
+        {
+            emitChunk(out, cType, cVer, sub, cLen, st);
+        }
+    }
+    if (structChunkPos != static_cast<std::size_t>(-1) && structLen == 28)
+        putU32(out.data() + structChunkPos + 12 + 12, hasTex ? 1u : 0u);
+    return out;
+}
+
+static std::vector<std::uint8_t> sanitizeMaterialList(const std::uint8_t* data, std::size_t len, SanitizeStats& st)
+{
+    std::vector<std::uint8_t> out;
+    std::size_t off = 0;
+    while (off + 12 <= len)
+    {
+        std::uint32_t cType = rdU32(data + off);
+        std::uint32_t cLen = rdU32(data + off + 4);
+        std::uint32_t cVer = rdU32(data + off + 8);
+        off += 12;
+        if (cLen > len - off) break;
+        const std::uint8_t* sub = data + off;
+        off += cLen;
+
+        if (cType == RWID_MATERIAL)
+        {
+            ++st.numMaterials;
+            std::vector<std::uint8_t> m = sanitizeMaterial(sub, cLen, st);
+            emitChunkVec(out, cType, cVer, m, st);
+        }
+        else
+        {
+            emitChunk(out, cType, cVer, sub, cLen, st);
+        }
+    }
+    return out;
+}
+
+static std::vector<std::uint8_t> sanitizeGeometry(const std::uint8_t* data, std::size_t len, SanitizeStats& st)
+{
+    std::vector<std::uint8_t> out;
+    GeomInfoStat gs{};
+    std::size_t off = 0;
+    while (off + 12 <= len)
+    {
+        std::uint32_t cType = rdU32(data + off);
+        std::uint32_t cLen = rdU32(data + off + 4);
+        std::uint32_t cVer = rdU32(data + off + 8);
+        off += 12;
+        if (cLen > len - off) break;
+        const std::uint8_t* sub = data + off;
+        off += cLen;
+
+        if (cType == RWID_STRUCT && cLen >= 16)
+        {
+            std::vector<std::uint8_t> sb(sub, sub + cLen);
+            std::uint32_t fmt = rdU32(sb.data() + 0);
+            std::uint32_t nTri = rdU32(sb.data() + 4);
+            std::uint32_t nVert = rdU32(sb.data() + 8);
+            std::uint32_t nMorph = rdU32(sb.data() + 12);
+            std::uint32_t nUV = (fmt >> 16) & 0xFFu;
+            if (nUV == 0)
+            {
+                if ((fmt & 0x80u) != 0) nUV = 2;
+                else if ((fmt & 0x04u) != 0) nUV = 1;
+            }
+            bool isNative = (fmt & 0x01000000u) != 0;
+            gs.format = fmt;
+            gs.numTris = nTri;
+            gs.numVerts = nVert;
+            gs.numMorphs = nMorph;
+            gs.numUVs = nUV;
+            gs.isNative = isNative;
+            if (isNative)
+            {
+                ++st.nativeGeomCount;
+                st.warnings.push_back("Geometry memiliki flag rpGEOMETRYNATIVE (0x01000000).");
+            }
+            else
+            {
+                std::uint64_t pos = 16;
+                bool ok = true;
+                if ((fmt & 0x08u) != 0) pos += static_cast<std::uint64_t>(nVert) * 4u;
+                pos += static_cast<std::uint64_t>(nUV) * static_cast<std::uint64_t>(nVert) * 8u;
+                if (pos + static_cast<std::uint64_t>(nTri) * 8u <= sb.size())
+                {
+                    for (std::uint32_t t = 0; t < nTri; ++t)
+                    {
+                        std::uint8_t* tp = sb.data() + pos + static_cast<std::size_t>(t) * 8u;
+                        for (int vi : { 0, 2, 6 })
+                        {
+                            std::uint16_t idx = rdU16(tp + vi);
+                            if (nVert > 0 && idx >= nVert)
+                            {
+                                putU16(tp + vi, 0);
+                                ++gs.clampedIndices;
+                                ++st.clampedTriIndices;
+                            }
+                        }
+                    }
+                    pos += static_cast<std::uint64_t>(nTri) * 8u;
+                }
+                else
+                {
+                    ok = false;
+                }
+                if (ok)
+                {
+                    for (std::uint32_t m = 0; m < nMorph; ++m)
+                    {
+                        if (pos + 24 > sb.size()) { ok = false; break; }
+                        for (int s = 0; s < 4; ++s)
+                        {
+                            float fv = rdF32(sb.data() + pos + s * 4);
+                            if (!std::isfinite(fv)) { putF32(sb.data() + pos + s * 4, 0.0f); ++st.fixedNanFloats; }
+                        }
+                        std::uint32_t hasV = rdU32(sb.data() + pos + 16);
+                        std::uint32_t hasN = rdU32(sb.data() + pos + 20);
+                        pos += 24;
+                        if (hasV)
+                        {
+                            std::uint64_t bytes = static_cast<std::uint64_t>(nVert) * 12u;
+                            if (pos + bytes > sb.size()) { ok = false; break; }
+                            for (std::uint32_t v = 0; v < nVert * 3u; ++v)
+                            {
+                                float fv = rdF32(sb.data() + pos + v * 4u);
+                                if (!std::isfinite(fv)) { putF32(sb.data() + pos + v * 4u, 0.0f); ++st.fixedNanFloats; }
+                            }
+                            pos += bytes;
+                        }
+                        if (hasN)
+                        {
+                            std::uint64_t bytes = static_cast<std::uint64_t>(nVert) * 12u;
+                            if (pos + bytes > sb.size()) { ok = false; break; }
+                            for (std::uint32_t v = 0; v < nVert * 3u; ++v)
+                            {
+                                float fv = rdF32(sb.data() + pos + v * 4u);
+                                if (!std::isfinite(fv)) { putF32(sb.data() + pos + v * 4u, 0.0f); ++st.fixedNanFloats; }
+                            }
+                            pos += bytes;
+                        }
+                    }
+                }
+                if (ok && pos == sb.size() && gCfg.binMeshTriList && (fmt & 0x01u) != 0)
+                    putU32(sb.data() + 0, fmt & ~0x01u); // samakan dengan BinMesh TriList
+            }
+            emitChunkVec(out, cType, cVer, sb, st);
+        }
+        else if (cType == RWID_MATLIST)
+        {
+            std::vector<std::uint8_t> ml = sanitizeMaterialList(sub, cLen, st);
+            emitChunkVec(out, cType, cVer, ml, st);
+        }
+        else if (cType == RWID_EXTENSION)
+        {
+            std::vector<std::uint8_t> ext = sanitizeExtension(
+                sub, cLen, EXT_GEOM, gs.isNative, gs.numVerts, &gs, nullptr, nullptr, st);
+            emitChunkVec(out, cType, cVer, ext, st);
+        }
+        else
+        {
+            emitChunk(out, cType, cVer, sub, cLen, st);
+        }
+    }
+    st.geoms.push_back(gs);
+    return out;
+}
+
+static std::vector<std::uint8_t> sanitizeFrameList(const std::uint8_t* data, std::size_t len,
+                                                   const std::vector<std::string>& fallbackNames,
+                                                   const std::vector<std::int32_t>& fallbackParents,
+                                                   SanitizeStats& st)
+{
+    std::vector<std::uint8_t> out;
+    std::vector<std::int32_t> fileParents;
+    std::uint32_t numFrames = 0;
+    std::uint32_t frameIdx = 0;
+
+    std::vector<std::vector<std::uint8_t>> extList;
+    std::vector<std::uint32_t> extVerList;
+    bool anyNodeName = false;
+
+    std::size_t off = 0;
+    while (off + 12 <= len)
+    {
+        std::uint32_t cType = rdU32(data + off);
+        std::uint32_t cLen = rdU32(data + off + 4);
+        std::uint32_t cVer = rdU32(data + off + 8);
+        off += 12;
+        if (cLen > len - off) break;
+        const std::uint8_t* sub = data + off;
+        off += cLen;
+
+        if (cType == RWID_STRUCT && cLen >= 4)
+        {
+            std::vector<std::uint8_t> sb(sub, sub + cLen);
+            numFrames = rdU32(sb.data());
+            st.numFrames = numFrames;
+            if (sb.size() >= 4u + static_cast<std::size_t>(numFrames) * 56u)
+            {
+                fileParents.resize(numFrames, -1);
+                for (std::uint32_t i = 0; i < numFrames; ++i)
+                {
+                    std::uint8_t* fp = sb.data() + 4u + static_cast<std::size_t>(i) * 56u;
+                    for (int k = 0; k < 12; ++k)
+                    {
+                        float fv = rdF32(fp + k * 4);
+                        if (!std::isfinite(fv)) { putF32(fp + k * 4, 0.0f); ++st.fixedNanFloats; }
+                    }
+                    std::int32_t par = rdI32(fp + 48);
+                    if (par < -1 || par >= static_cast<std::int32_t>(numFrames))
+                        par = -1;
+                    fileParents[i] = par;
+                }
+            }
+            emitChunkVec(out, cType, cVer, sb, st);
+        }
+        else if (cType == RWID_EXTENSION)
+        {
+            bool sawNn = false;
+            std::string nm;
+            std::vector<std::uint8_t> ext = sanitizeExtension(
+                sub, cLen, EXT_FRAME, false, 0, nullptr, &sawNn, &nm, st);
+            if (sawNn) anyNodeName = true;
+            st.frameNames.push_back(nm);
+            extList.push_back(ext);
+            extVerList.push_back(cVer);
+            ++frameIdx;
+        }
+        else
+        {
+            emitChunk(out, cType, cVer, sub, cLen, st);
+        }
+    }
+
+    // Injeksi NodeName hanya jika RpClumpStreamWrite benar-benar tidak menulis 0x0253F2FE
+    bool bisaInjek = gCfg.injectNodeName && !anyNodeName && numFrames > 0 &&
+                     extList.size() == numFrames &&
+                     fallbackNames.size() == numFrames &&
+                     fallbackParents.size() == numFrames &&
+                     fileParents == fallbackParents;
+
+    for (std::size_t i = 0; i < extList.size(); ++i)
+    {
+        if (bisaInjek && !fallbackNames[i].empty())
+        {
+            emitChunk(extList[i], RWID_RS_NODENAME, kRwVerGtasaPc,
+                      reinterpret_cast<const std::uint8_t*>(fallbackNames[i].c_str()),
+                      fallbackNames[i].size(), st);
+            if (i < st.frameNames.size()) st.frameNames[i] = fallbackNames[i];
+            ++st.nodeNamesInjected;
+        }
+        emitChunkVec(out, RWID_EXTENSION, extVerList[i], extList[i], st);
+    }
+    return out;
+}
+
+static std::vector<std::uint8_t> sanitizeGeometryList(const std::uint8_t* data, std::size_t len, SanitizeStats& st)
+{
+    std::vector<std::uint8_t> out;
+    std::size_t off = 0;
+    while (off + 12 <= len)
+    {
+        std::uint32_t cType = rdU32(data + off);
+        std::uint32_t cLen = rdU32(data + off + 4);
+        std::uint32_t cVer = rdU32(data + off + 8);
+        off += 12;
+        if (cLen > len - off) break;
+        const std::uint8_t* sub = data + off;
+        off += cLen;
+
+        if (cType == RWID_GEOMETRY)
+        {
+            std::vector<std::uint8_t> g = sanitizeGeometry(sub, cLen, st);
+            emitChunkVec(out, cType, cVer, g, st);
+        }
+        else
+        {
+            emitChunk(out, cType, cVer, sub, cLen, st);
+        }
+    }
+    return out;
+}
+
+static std::vector<std::uint8_t> sanitizeAtomic(const std::uint8_t* data, std::size_t len, SanitizeStats& st)
+{
+    std::vector<std::uint8_t> out;
+    std::size_t off = 0;
+    while (off + 12 <= len)
+    {
+        std::uint32_t cType = rdU32(data + off);
+        std::uint32_t cLen = rdU32(data + off + 4);
+        std::uint32_t cVer = rdU32(data + off + 8);
+        off += 12;
+        if (cLen > len - off) break;
+        const std::uint8_t* sub = data + off;
+        off += cLen;
+
+        if (cType == RWID_EXTENSION)
+        {
+            std::vector<std::uint8_t> ext = sanitizeExtension(
+                sub, cLen, EXT_ATOMIC, false, 0, nullptr, nullptr, nullptr, st);
+            emitChunkVec(out, cType, cVer, ext, st);
+        }
+        else
+        {
+            emitChunk(out, cType, cVer, sub, cLen, st);
+        }
+    }
+    return out;
+}
+
+static bool sanitizeDffBuffer(const std::vector<std::uint8_t>& raw,
+                              const std::vector<std::string>& fallbackNames,
+                              const std::vector<std::int32_t>& fallbackParents,
+                              std::vector<std::uint8_t>* outClean,
+                              SanitizeStats* outStats)
+{
+    if (outClean == nullptr || outStats == nullptr || raw.size() < 12) return false;
+    outClean->clear();
+    *outStats = SanitizeStats{};
+
+    std::uint32_t topType = rdU32(raw.data());
+    std::uint32_t topLen = rdU32(raw.data() + 4);
+    std::uint32_t topVer = rdU32(raw.data() + 8);
+    if (topType != RWID_CLUMP || topLen > raw.size() - 12)
+    {
+        outStats->warnings.push_back("Header top-level bukan RWID_CLUMP (0x10) yang valid.");
+        return false;
+    }
+
+    const std::uint8_t* clumpData = raw.data() + 12;
+    std::vector<std::uint8_t> clumpBody;
+    std::size_t off = 0;
+    while (off + 12 <= topLen)
+    {
+        std::uint32_t cType = rdU32(clumpData + off);
+        std::uint32_t cLen = rdU32(clumpData + off + 4);
+        std::uint32_t cVer = rdU32(clumpData + off + 8);
+        off += 12;
+        if (cLen > topLen - off)
+        {
+            outStats->warnings.push_back("Chunk di dalam RpClump terpotong.");
+            break;
+        }
+        const std::uint8_t* sub = clumpData + off;
+        off += cLen;
+
+        if (cType == RWID_FRAMELIST)
+        {
+            std::vector<std::uint8_t> fl = sanitizeFrameList(sub, cLen, fallbackNames, fallbackParents, *outStats);
+            emitChunkVec(clumpBody, cType, cVer, fl, *outStats);
+        }
+        else if (cType == RWID_GEOMLIST)
+        {
+            std::vector<std::uint8_t> gl = sanitizeGeometryList(sub, cLen, *outStats);
+            emitChunkVec(clumpBody, cType, cVer, gl, *outStats);
+        }
+        else if (cType == RWID_ATOMIC)
+        {
+            ++outStats->numAtomics;
+            std::vector<std::uint8_t> at = sanitizeAtomic(sub, cLen, *outStats);
+            emitChunkVec(clumpBody, cType, cVer, at, *outStats);
+        }
+        else if (cType == RWID_EXTENSION)
+        {
+            std::vector<std::uint8_t> ext = sanitizeExtension(
+                sub, cLen, EXT_CLUMP, false, 0, nullptr, nullptr, nullptr, *outStats);
+            emitChunkVec(clumpBody, cType, cVer, ext, *outStats);
+        }
+        else
+        {
+            // Light / Camera / Struct tetap diteruskan utuh
+            emitChunk(clumpBody, cType, cVer, sub, cLen, *outStats);
+        }
+    }
+
+    emitChunkVec(*outClean, RWID_CLUMP, topVer, clumpBody, *outStats);
+    return true;
+}
+
+// =======================================================
+// 11. PROSES UNLOCK, LAPORAN & DIAGNOSTIK FALLBACK
+// =======================================================
+static void tulisDiagnostikGagalKeRecon(const InfoTargetVeh& info, std::uintptr_t clumpClean,
+                                        const char* label, const std::string& alasan)
+{
+    char head[260];
+    tulisRecon("");
+    std::snprintf(head, sizeof(head), "--- [DIAG %s] id=%u name=%s alasan=%s ---",
+                  label, static_cast<unsigned>(info.modelId), info.modelName.c_str(), alasan.c_str());
+    tulisRecon(head);
+    hexDumpAman(gPathRecon, "CEntity", info.entAddr, 0x80);
+    if (info.modelInfoAddr != 0)
+        hexDumpAman(gPathRecon, "CVehicleModelInfo", info.modelInfoAddr, 0x80);
+    if (clumpClean != 0)
+    {
+        hexDumpAman(gPathRecon, "RpClump", clumpClean, 0x60);
+        std::uintptr_t atomNext = 0;
+        if (bacaMemAman(clumpClean + 0x10, &atomNext, 8))
+        {
+            std::uintptr_t cleanNext = stripTbiPtr(atomNext);
+            if (cleanNext > 0x10000ULL && cleanNext != clumpClean + 0x10 && cleanNext > 0x58)
+            {
+                std::uintptr_t candAtomic = cleanNext - 0x58;
+                hexDumpAman(gPathRecon, "RpAtomic(cand next-0x58)", candAtomic, 0x80);
+                std::uintptr_t candGeom = 0;
+                if (bacaMemAman(candAtomic + 0x28, &candGeom, 8))
+                    hexDumpAman(gPathRecon, "RpGeometry(cand atomic+0x28)", stripTbiPtr(candGeom), 0xA0);
+            }
+        }
     }
 }
 
-static void dumpSnapshotEntity(void* ent, int mode, int kind, float dist, const char* alasan)
+static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
+                            const std::string& tagSuf, const std::string& labelSuf,
+                            std::string* outSavedDff)
 {
-    ++gReconCounter;
-    char head[220];
-    tulisRecon("");
-    std::snprintf(head, sizeof(head),
-                  "--- [RECON #%d] alasan=%s mode=%d kind=%s dist=%.2f ent=0x%llX ---",
-                  gReconCounter, alasan, mode, namaJenisKendaraan(kind), dist,
-                  static_cast<unsigned long long>(stripTbiPtr(reinterpret_cast<std::uintptr_t>(ent))));
-    tulisRecon(head);
+    std::uintptr_t clumpClean = 0, rootFrame = 0;
+    bool hasAtomics = false;
+    if (!cekClumpValid(clumpRaw, &clumpClean, &rootFrame, &hasAtomics) || !hasAtomics)
+    {
+        tulisLog("EXPORT DILEWATI: RpClump NULL / tidak valid / atomicList kosong.");
+        return false;
+    }
 
+    bool atomicFault = false;
+    int atomicCountPre = hitungAtomicAman(clumpClean, &atomicFault);
+    if (atomicFault || atomicCountPre == 0)
+    {
+        std::string alasan = atomicFault ? "SIGSEGV saat iterasi atomic" : "0 atomic di RpClump";
+        tulisDiagnostikGagalKeRecon(info, clumpClean, labelSuf.c_str(), alasan);
+        tulisLog(("EXPORT BATAL: " + alasan).c_str());
+        return false;
+    }
+
+    std::vector<std::string> fbNames;
+    std::vector<std::int32_t> fbParents;
+    if (gCfg.injectNodeName && rootFrame != 0)
+        kumpulkanNamaFrameBFS(rootFrame, &fbNames, &fbParents);
+
+    std::vector<std::uint8_t> rawBuf;
+    std::string writeErr;
+    if (!jalankanClumpStreamWriteAman(clumpClean, &rawBuf, &writeErr))
+    {
+        tulisDiagnostikGagalKeRecon(info, clumpClean, labelSuf.c_str(), writeErr);
+        tulisLog(("EXPORT GAGAL (" + labelSuf + "): " + writeErr).c_str());
+        return false;
+    }
+
+    std::string baseName = bersihkanNamaFile(info.modelName, info.modelId) + tagSuf;
+    if (gCfg.simpanRaw)
+    {
+        std::string rawPath = buatPathUnik(gPathOutDir, baseName + "_raw", ".dff");
+        std::string err;
+        tulisFileBiner(rawPath, rawBuf.data(), rawBuf.size(), &err);
+    }
+
+    std::vector<std::uint8_t> cleanBuf;
+    SanitizeStats st;
+    bool sanOk = sanitizeDffBuffer(rawBuf, fbNames, fbParents, &cleanBuf, &st);
+    const std::vector<std::uint8_t>& finalBuf = sanOk ? cleanBuf : rawBuf;
+
+    std::string dffPath = buatPathUnik(gPathOutDir, baseName, ".dff");
+    std::string saveErr;
+    if (!tulisFileBiner(dffPath, finalBuf.data(), finalBuf.size(), &saveErr))
+    {
+        tulisLog(("GAGAL SIMPAN DFF: " + saveErr).c_str());
+        return false;
+    }
+
+    if (st.nativeGeomCount > 0)
+        tulisDiagnostikGagalKeRecon(info, clumpClean, labelSuf.c_str(), "rpGEOMETRYNATIVE terdeteksi");
+
+    // Simpan laporan terstruktur
+    std::string repPath = dffPath.substr(0, dffPath.size() - 4) + "_unlock_report.txt";
+    FILE* rf = std::fopen(repPath.c_str(), "w");
+    if (rf != nullptr)
+    {
+        std::fprintf(rf, "=== DFF UNLOCK v0.2 REPORT ===\n");
+        std::fprintf(rf, "Model ID     : %u (%s / %s)\n",
+                     static_cast<unsigned>(info.modelId),
+                     info.modelName.empty() ? "-" : info.modelName.c_str(),
+                     info.gameName.empty() ? "-" : info.gameName.c_str());
+        std::fprintf(rf, "TXD Index    : %d\n", static_cast<int>(info.txdIndex));
+        std::fprintf(rf, "Stream Info  : img=%u pos=%u sz=%u state=%u\n",
+                     static_cast<unsigned>(info.imgId), info.cdPosn, info.cdSize,
+                     static_cast<unsigned>(info.streamState));
+        std::fprintf(rf, "Sumber Clump : %s @ 0x%llX (preAtomics=%d)\n",
+                     labelSuf.c_str(), static_cast<unsigned long long>(clumpClean), atomicCountPre);
+        std::fprintf(rf, "Output DFF   : %s\n", dffPath.c_str());
+        std::fprintf(rf, "Ukuran       : raw=%zu byte -> clean=%zu byte\n", rawBuf.size(), finalBuf.size());
+        std::fprintf(rf, "Sanitizer    : %s | stampVer=%u | binMeshStrip->List=%u | degenRemoved=%u\n",
+                     sanOk ? "OK" : "FALLBACK_RAW",
+                     st.versionRestamped, st.binMeshConverted, st.degenTrisRemoved);
+        std::fprintf(rf, "Struktur     : frames=%u (nodeKept=%u, nodeInjected=%u) | atomics=%u | geoms=%zu | mats=%u\n",
+                     st.numFrames, st.nodeNamesKept, st.nodeNamesInjected,
+                     st.numAtomics, st.geoms.size(), st.numMaterials);
+        std::fprintf(rf, "Perbaikan    : strippedExt=%u | fixedNaN=%u | clampedTriIdx=%u | nativeGeom=%u\n",
+                     st.strippedExtChunks, st.fixedNanFloats, st.clampedTriIndices, st.nativeGeomCount);
+
+        std::fprintf(rf, "\n[GEOMETRIES]\n");
+        for (std::size_t i = 0; i < st.geoms.size(); ++i)
+        {
+            const GeomInfoStat& g = st.geoms[i];
+            std::fprintf(rf, "  G%zu: fmt=0x%08X tris=%u verts=%u morph=%u uv=%u native=%d binMesh=%d(strip=%d,meshes=%u) degen=%u clamp=%u\n",
+                         i, g.format, g.numTris, g.numVerts, g.numMorphs, g.numUVs,
+                         g.isNative ? 1 : 0, g.hasBinMesh ? 1 : 0, g.wasStrip ? 1 : 0,
+                         g.binMeshCount, g.degenRemoved, g.clampedIndices);
+        }
+
+        if (!st.frameNames.empty())
+        {
+            std::fprintf(rf, "\n[FRAMES]\n");
+            for (std::size_t i = 0; i < st.frameNames.size(); ++i)
+                std::fprintf(rf, "  F%zu: %s\n", i, st.frameNames[i].empty() ? "(kosong)" : st.frameNames[i].c_str());
+        }
+        if (!st.texNames.empty())
+        {
+            std::fprintf(rf, "\n[TEXTURES]\n");
+            for (std::size_t i = 0; i < st.texNames.size(); ++i)
+                std::fprintf(rf, "  - %s\n", st.texNames[i].c_str());
+        }
+        if (!st.strippedLog.empty())
+        {
+            std::fprintf(rf, "\n[STRIPPED_EXT]\n");
+            for (std::size_t i = 0; i < st.strippedLog.size(); ++i)
+                std::fprintf(rf, "  - %s\n", st.strippedLog[i].c_str());
+        }
+        if (!st.warnings.empty())
+        {
+            std::fprintf(rf, "\n[WARNINGS]\n");
+            for (std::size_t i = 0; i < st.warnings.size(); ++i)
+                std::fprintf(rf, "  ! %s\n", st.warnings[i].c_str());
+        }
+        std::fclose(rf);
+    }
+
+    char logBuf[300];
+    std::snprintf(logBuf, sizeof(logBuf),
+                  "EXPORT OK [%s] id=%u raw=%zuB clean=%zuB geoms=%zu stripConv=%u junk=%u native=%u -> %s",
+                  labelSuf.c_str(), static_cast<unsigned>(info.modelId),
+                  rawBuf.size(), finalBuf.size(), st.geoms.size(),
+                  st.binMeshConverted, st.strippedExtChunks, st.nativeGeomCount, dffPath.c_str());
+    tulisLog(logBuf);
+
+    if (outSavedDff != nullptr) *outSavedDff = dffPath;
+    return true;
+}
+
+static void prosesUnlockKendaraan(void* ent, int mode, int kind)
+{
+    ++gExportCounter;
     if (ent == nullptr)
     {
-        tulisRecon(" Target NULL (sedang tidak di dalam/dekat kendaraan).");
+        tulisLog("EXPORT BATAL: tidak ada target kendaraan.");
+        antreToast(false, "Tidak ada kendaraan di dekat/dipakai.");
         return;
     }
 
-    std::uintptr_t entAddr = stripTbiPtr(reinterpret_cast<std::uintptr_t>(ent));
-    std::uintptr_t vptr = 0;
-    if (bacaMemAman(entAddr, &vptr, sizeof(vptr)))
+    InfoTargetVeh info = kumpulkanInfoTarget(ent);
+    char startBuf[240];
+    std::snprintf(startBuf, sizeof(startBuf),
+                  "MULAI EXPORT #%d mode=%d kind=%s id=%u name=%s ent=0x%llX tpl=0x%llX inst=0x%llX",
+                  gExportCounter, mode, namaJenisKendaraan(kind),
+                  static_cast<unsigned>(info.modelId),
+                  info.modelName.empty() ? "?" : info.modelName.c_str(),
+                  static_cast<unsigned long long>(info.entAddr),
+                  static_cast<unsigned long long>(info.templateClump),
+                  static_cast<unsigned long long>(info.instanceClump));
+    tulisLog(startBuf);
+
+    int berhasil = 0;
+    std::string lastPath;
+
+    if (gCfg.sumberClump == 2)
     {
-        Dl_info info{};
-        const char* sname = "(unknown)";
-        if (dladdr(reinterpret_cast<void*>(stripTbiPtr(vptr)), &info) != 0 && info.dli_sname != nullptr)
-            sname = info.dli_sname;
-        std::snprintf(head, sizeof(head), " vptr=0x%llX sym=%s",
-                      static_cast<unsigned long long>(stripTbiPtr(vptr)), sname);
-        tulisRecon(head);
+        if (eksporSatuClump(info, info.templateClump, "_tpl", "TEMPLATE", &lastPath)) ++berhasil;
+        if (eksporSatuClump(info, info.instanceClump, "_inst", "INSTANCE", &lastPath)) ++berhasil;
+    }
+    else if (gCfg.sumberClump == 1)
+    {
+        if (eksporSatuClump(info, info.instanceClump, "", "INSTANCE", &lastPath)) ++berhasil;
+        else if (eksporSatuClump(info, info.templateClump, "_tpl", "TEMPLATE", &lastPath)) ++berhasil;
+    }
+    else
+    {
+        if (eksporSatuClump(info, info.templateClump, "", "TEMPLATE", &lastPath)) ++berhasil;
+        else if (eksporSatuClump(info, info.instanceClump, "_inst", "INSTANCE", &lastPath)) ++berhasil;
     }
 
-    CVector pos = {};
-    if (bacaPosisiEntityAman(ent, &pos))
+    if (berhasil > 0)
     {
-        std::snprintf(head, sizeof(head), " pos=(%.2f, %.2f, %.2f)", pos.x, pos.y, pos.z);
-        tulisRecon(head);
+        std::size_t slash = lastPath.find_last_of('/');
+        std::string fname = (slash != std::string::npos) ? lastPath.substr(slash + 1) : lastPath;
+        antreToast(true, "DFF OK (%d): %s", berhasil, fname.c_str());
     }
-
-    // 1) Raw dump CEntity header 0x00..0x80
-    hexDumpAman(" CEntity", entAddr, 0x80);
-
-    // 2) Probe RpClump / m_pRwObject di ent+0x20
-    std::uintptr_t rwObj = 0;
-    if (bacaMemAman(entAddr + 0x20, &rwObj, sizeof(rwObj)))
+    else
     {
-        std::uintptr_t rwClean = stripTbiPtr(rwObj);
-        unsigned char rwHdr[8] = {};
-        if (bacaMemAman(rwClean, rwHdr, sizeof(rwHdr)))
-        {
-            std::snprintf(head, sizeof(head),
-                          " m_pRwObject (ent+0x20)=0x%llX rwHdr=[%u,%u,%u,%u] (type=2 berarti RpClump)",
-                          static_cast<unsigned long long>(rwClean),
-                          rwHdr[0], rwHdr[1], rwHdr[2], rwHdr[3]);
-            tulisRecon(head);
-            hexDumpAman(" RpClump", rwClean, 0x60);
-        }
-    }
-
-    // 3) Probe CColModel box
-    if (gFnGetColModel != nullptr)
-    {
-        void* cm = gFnGetColModel(ent);
-        std::uintptr_t cmClean = stripTbiPtr(reinterpret_cast<std::uintptr_t>(cm));
-        KamuiColBox box = {};
-        if (cmClean > 0x10000ULL && bacaMemAman(cmClean, &box, sizeof(box)))
-        {
-            std::snprintf(head, sizeof(head),
-                          " ColModel=0x%llX min=(%.2f,%.2f,%.2f) max=(%.2f,%.2f,%.2f)",
-                          static_cast<unsigned long long>(cmClean),
-                          box.m_vecMin.x, box.m_vecMin.y, box.m_vecMin.z,
-                          box.m_vecMax.x, box.m_vecMax.y, box.m_vecMax.z);
-            tulisRecon(head);
-        }
-    }
-
-    // 4) Scan kandidat m_nModelIndex di ent+0x24..0x54 (cross-check CModelInfo & CStreaming)
-    unsigned char entBytes[0x60] = {};
-    if (bacaMemAman(entAddr, entBytes, sizeof(entBytes)))
-    {
-        tulisRecon(" Kandidat m_nModelIndex (rentang ID kendaraan 400..611):");
-        int ketemu = 0;
-        for (std::size_t off = 0x24; off + 2 <= 0x54; off += 2)
-        {
-            std::uint16_t id = 0;
-            std::memcpy(&id, entBytes + off, 2);
-            if (id < 400u || id > 611u) continue;
-            ++ketemu;
-
-            std::uintptr_t miPtr = 0;
-            if (gPtrModelInfoPtrs != 0)
-            {
-                std::uintptr_t raw = 0;
-                if (bacaMemAman(gPtrModelInfoPtrs + static_cast<std::uintptr_t>(id) * sizeof(void*),
-                                &raw, sizeof(raw)))
-                {
-                    miPtr = stripTbiPtr(raw);
-                }
-            }
-
-            std::uint32_t cdSize = 0, cdPosn = 0;
-            unsigned char imgId = 255, stLoad = 255;
-            if (gPtrStreamingInfoBase != 0)
-            {
-                unsigned char si[20] = {};
-                if (bacaMemAman(gPtrStreamingInfoBase + static_cast<std::uintptr_t>(id) * 20u, si, 20))
-                {
-                    std::memcpy(&cdPosn, si + 8, 4);
-                    std::memcpy(&cdSize, si + 12, 4);
-                    imgId = si[7];
-                    stLoad = si[16];
-                }
-            }
-
-            std::snprintf(head, sizeof(head),
-                          " ent+0x%02zX => id=%u | modelInfo=0x%llX | stream[img=%u pos=%u sz=%u st=%u]",
-                          off, static_cast<unsigned>(id),
-                          static_cast<unsigned long long>(miPtr),
-                          static_cast<unsigned>(imgId), static_cast<unsigned>(cdPosn),
-                          static_cast<unsigned>(cdSize), static_cast<unsigned>(stLoad));
-            tulisRecon(head);
-
-            if (miPtr > 0x10000ULL && ketemu <= 3)
-            {
-                unsigned char miBuf[0xC0] = {};
-                if (bacaMemAman(miPtr, miBuf, sizeof(miBuf)))
-                {
-                    cetakStringsAsciiDariBuffer("MI_ASCII", miBuf, sizeof(miBuf));
-                }
-                hexDumpAman(" CVehicleModelInfo", miPtr, 0x80);
-            }
-        }
-        if (ketemu == 0)
-        {
-            tulisRecon(" (tidak ada nilai 400..611 di ent+0x24..0x54 -- cek hex CEntity di atas)");
-        }
-    }
-
-    // 5) Dump singkat CStreaming::ms_files jika simbol tersedia
-    if (gPtrStreamingFiles != 0)
-    {
-        unsigned char fbuf[0xC0] = {};
-        if (bacaMemAman(gPtrStreamingFiles, fbuf, sizeof(fbuf)))
-        {
-            cetakStringsAsciiDariBuffer("ms_files_ASCII", fbuf, sizeof(fbuf));
-        }
+        antreToast(true, "Export gagal! Cek DffUnlock_log & recon.");
     }
 }
 
 // =======================================================
-// 10. PEMBUATAN & POLLING TOMBOL KONTEKSTUAL "UNLOCK"
+// 12. PEMBUATAN & POLLING TOMBOL KONTEKSTUAL "UNLOCK"
 // =======================================================
 static jint bacaStaticIntAtau(JNIEnv* env, jclass cls, const char* nama, jint fallback)
 {
@@ -1450,7 +2704,7 @@ static void terapkanModeTombolDiUI(JNIEnv* env, int mode)
 
     if (gMidSetVisibility != nullptr)
     {
-        env->CallVoidMethod(gBtnRef, gMidSetVisibility, tampil ? 0 : 8); // VISIBLE / GONE
+        env->CallVoidMethod(gBtnRef, gMidSetVisibility, tampil ? 0 : 8);
         cekErrorJNI(env, "setVisibility");
     }
     if (gMidSetClickable != nullptr)
@@ -1469,19 +2723,11 @@ static void terapkanModeTombolDiUI(JNIEnv* env, int mode)
     if (tampil)
     {
         uint32_t isi = 0xD80B1D26u;
-        uint32_t garis = 0xFF22D3EEu; // cyan = di dalam kendaraan
+        uint32_t garis = 0xFF22D3EEu;
         const char* label = "UNLOCK";
-        if (mode == 2)
-        {
-            isi = 0xD8241A0Au;
-            garis = 0xFFFBBF24u; // amber = dekat kendaraan
-        }
-        else if (mode == 3)
-        {
-            isi = 0xD01E293Bu;
-            garis = 0xFF94A3B8u; // slate = idle (SelaluTampil=1)
-            label = "IDLE";
-        }
+        if (mode == 2) { isi = 0xD8241A0Au; garis = 0xFFFBBF24u; }
+        else if (mode == 3) { isi = 0xD01E293Bu; garis = 0xFF94A3B8u; label = "IDLE"; }
+
         setBackgroundTombol(env, gBtnRef, isi, garis, gTebalPxRuntime, gSudutPxRuntime);
         if (gMidSetAlpha != nullptr)
             env->CallVoidMethod(gBtnRef, gMidSetAlpha, static_cast<jfloat>(gAlphaSiap));
@@ -1512,7 +2758,7 @@ static void bersihkanRefTombol(JNIEnv* env)
     gPakaiWindowManager = false;
 }
 
-static void buatTombolDiUI(void* /*data*/)
+static void buatTombolDiUI(void*)
 {
     LepasTaskGuard lepas;
     if (aml == nullptr || gTombolDibuat.load() || !gBisaGetJNIEnv || !gBisaCurrentActivity) return;
@@ -1522,11 +2768,7 @@ static void buatTombolDiUI(void* /*data*/)
     jobject act = aml->GetCurrentActivity();
     if (act == nullptr)
     {
-        if (!gSudahLogTungguActivity)
-        {
-            gSudahLogTungguActivity = true;
-            tulisLog("Menunggu Activity aktif...");
-        }
+        if (!gSudahLogTungguActivity) { gSudahLogTungguActivity = true; tulisLog("Menunggu Activity aktif..."); }
         return;
     }
 
@@ -1605,11 +2847,7 @@ static void buatTombolDiUI(void* /*data*/)
 
     if (decorToken == nullptr)
     {
-        if (!gSudahLogTungguToken)
-        {
-            gSudahLogTungguToken = true;
-            tulisLog("Menunggu WindowToken Activity siap...");
-        }
+        if (!gSudahLogTungguToken) { gSudahLogTungguToken = true; tulisLog("Menunggu WindowToken Activity siap..."); }
         bersihkanKelas();
         return;
     }
@@ -1630,7 +2868,6 @@ static void buatTombolDiUI(void* /*data*/)
     int hPx = dpKePx(gCfg.tinggiDp);
     gSudutPxRuntime = hPx / 2;
     gTebalPxRuntime = dpKePx(2);
-    float teksSp = 12.0f;
 
     int maxX = (lebar > wPx) ? (lebar - wPx) : 0;
     int maxY = (tinggi > hPx) ? (tinggi - hPx) : 0;
@@ -1664,7 +2901,6 @@ static void buatTombolDiUI(void* /*data*/)
 
     if (cekErrorJNI(env, "GetMethodID Toggle") || !midBtnCtor || !gMidIsChecked || !gMidSetChecked)
     {
-        tulisLog("GAGAL: Method ID ToggleButton tidak lengkap.");
         env->DeleteLocalRef(decorToken);
         bersihkanKelas();
         return;
@@ -1679,7 +2915,7 @@ static void buatTombolDiUI(void* /*data*/)
     }
 
     env->CallVoidMethod(btn, midAllCaps, JNI_FALSE);
-    env->CallVoidMethod(btn, midTextSize, 2, static_cast<jfloat>(teksSp));
+    env->CallVoidMethod(btn, midTextSize, 2, static_cast<jfloat>(12.0f));
     env->CallVoidMethod(btn, midTextColor, static_cast<jint>(0xFFFFFFFFu));
     env->CallVoidMethod(btn, midGravity, 17);
     env->CallVoidMethod(btn, midPadding, 0, 0, 0, 0);
@@ -1740,7 +2976,7 @@ static void buatTombolDiUI(void* /*data*/)
             jobject lp = env->NewObject(clsWMLP, midWMLPC, wPx, hPx, typePanel, flags, fmtTrans);
             if (!cekErrorJNI(env, "getWM/newLP") && wm != nullptr && lp != nullptr)
             {
-                env->SetIntField(lp, fidGravity, 51); // TOP | LEFT
+                env->SetIntField(lp, fidGravity, 51);
                 env->SetIntField(lp, fidX, targetX);
                 env->SetIntField(lp, fidY, targetY);
                 env->SetObjectField(lp, fidToken, decorToken);
@@ -1801,8 +3037,6 @@ static void buatTombolDiUI(void* /*data*/)
     if (berhasilWM || berhasilFL)
     {
         gActivityRef = env->NewGlobalRef(act);
-
-        // Simpan ApplicationContext untuk Toast JNI agar aman dari leak Activity
         jclass clsCtx = env->FindClass("android/content/Context");
         if (!cekErrorJNI(env, "FindClass Context") && clsCtx != nullptr)
         {
@@ -1826,7 +3060,7 @@ static void buatTombolDiUI(void* /*data*/)
         std::snprintf(buf, sizeof(buf), "Tombol UNLOCK siap! pos=(%d,%d) sz=%dx%d WM=%d",
                       targetX, targetY, wPx, hPx, berhasilWM ? 1 : 0);
         tulisLog(buf);
-        antreToast(false, "DffUnlock Recon v0.1 siap!");
+        antreToast(false, "DffUnlock v0.2 siap!");
         kurasAntreanToastDiUI(env, gActivityRef);
     }
     else
@@ -1888,7 +3122,7 @@ static void sinkronKotakTombolDiUI(JNIEnv* env)
     }
 }
 
-static void pollTombolDiUI(void* /*data*/)
+static void pollTombolDiUI(void*)
 {
     LepasTaskGuard lepas;
     if (aml == nullptr || !gTombolDibuat.load()) return;
@@ -1896,11 +3130,8 @@ static void pollTombolDiUI(void* /*data*/)
     JNIEnv* env = aml->GetJNIEnvironment();
     if (env == nullptr) return;
 
-    // Eksekusi vibro & toast dari game thread di UI thread (tetap aktif walau tombol GONE)
     if (gMintaVibro.exchange(false))
-    {
         if (gBisaDoVibro) aml->DoVibro(25);
-    }
     kurasAntreanToastDiUI(env, gActivityRef);
 
     if (gBtnRef == nullptr || !gMidIsChecked || !gMidSetChecked) return;
@@ -1908,7 +3139,6 @@ static void pollTombolDiUI(void* /*data*/)
     int mode = gTargetMode.load();
     if (mode != gUiModeApplied)
         terapkanModeTombolDiUI(env, mode);
-
     if (mode == 0) return;
 
     sinkronKotakTombolDiUI(env);
@@ -1925,12 +3155,7 @@ static void pollTombolDiUI(void* /*data*/)
     bool picu = false;
     if (ditekan == JNI_TRUE)
     {
-        if (!gBtnWasPressed)
-        {
-            gBtnWasPressed = true;
-            gBtnFiredWhileHeld = true;
-            picu = true;
-        }
+        if (!gBtnWasPressed) { gBtnWasPressed = true; gBtnFiredWhileHeld = true; picu = true; }
     }
     else
     {
@@ -1950,7 +3175,7 @@ static void pollTombolDiUI(void* /*data*/)
     if (picu && !echoRilis)
     {
         if (gBisaDoVibro) aml->DoVibro(25);
-        gMintaRecon.store(true);
+        gMintaExport.store(true);
         tulisLog("TOMBOL UNLOCK DIKETUK (UI)");
     }
 }
@@ -1972,12 +3197,12 @@ static void prosesMultiTouchUnlock(double sekarang)
             DffVec2 pos = gFnTouchGetPos(i);
             if (pos.x >= x1 - p && pos.x <= x2 + p && pos.y >= y1 - p && pos.y <= y2 + p)
             {
-                if (sekarang - gWaktuTouchTerakhir >= 0.25)
+                if (sekarang - gWaktuTouchTerakhir >= 0.30)
                 {
                     gWaktuTouchTerakhir = sekarang;
                     gLastTouchHitMs.store(waktuSekarangMs());
                     gMintaVibro.store(true);
-                    gMintaRecon.store(true);
+                    gMintaExport.store(true);
                     tulisLog("TOMBOL UNLOCK DIKETUK (multi-touch)");
                 }
             }
@@ -1987,7 +3212,7 @@ static void prosesMultiTouchUnlock(double sekarang)
 }
 
 // =======================================================
-// 11. HOOK CGame::Process()
+// 13. HOOK CGame::Process() & TITIK MASUK
 // =======================================================
 static void Hook_CGameProcess()
 {
@@ -2002,23 +3227,15 @@ static void Hook_CGameProcess()
 
     double sekarang = waktuSekarangDetik();
 
-    // Jalankan resolusi tabel + scan ELF sekali setelah game benar-benar aktif
-    if (!gSudahReconAwal && gFnFindPlayerPed != nullptr && gFnFindPlayerPed(0) != nullptr)
+    if (!gSudahInitSimbol && gFnFindPlayerPed != nullptr && gFnFindPlayerPed(0) != nullptr)
     {
-        gSudahReconAwal = true;
+        gSudahInitSimbol = true;
         void* handle = aml->GetLibHandle("libGTASA.so");
         if (handle == nullptr) handle = dlopen("libGTASA.so", RTLD_NOLOAD);
         if (handle != nullptr)
-        {
-            tulisRecon("");
-            tulisRecon("--- [2] RESOLUSI TABEL & SIMBOL ELF libGTASA.so ---");
             resolveTabelMesin(handle);
-            dl_iterate_phdr(scanElfDffCallback, nullptr);
-            tulisLog("Recon awal ELF & tabel selesai -> DffUnlock_recon.txt");
-        }
     }
 
-    // Perbarui mode tombol kontekstual setiap 0.20s
     if (sekarang - gWaktuScanTargetTerakhir >= 0.20)
     {
         gWaktuScanTargetTerakhir = sekarang;
@@ -2030,23 +3247,13 @@ static void Hook_CGameProcess()
         gTargetKind.store(kind);
     }
 
-    // Jika tombol UNLOCK diketuk -> dump entity target segar di main thread
-    if (gMintaRecon.exchange(false) && (sekarang - gWaktuReconTerakhir >= 0.30))
+    if (gMintaExport.exchange(false) && (sekarang - gWaktuExportTerakhir >= 0.45))
     {
-        gWaktuReconTerakhir = sekarang;
+        gWaktuExportTerakhir = sekarang;
         int mode = 0, kind = VK_NONE;
         float dist = -1.0f;
         void* ent = cariTargetKendaraan(&mode, &kind, &dist);
-        dumpSnapshotEntity(ent, mode, kind, dist, "UNLOCK_TAP");
-        if (ent != nullptr)
-        {
-            antreToast(true, "Recon #%d [%s] -> DffUnlock_recon.txt",
-                       gReconCounter, namaJenisKendaraan(kind));
-        }
-        else
-        {
-            antreToast(false, "Tidak ada kendaraan dekat - recon kosong dicatat.");
-        }
+        prosesUnlockKendaraan(ent, mode, kind);
     }
 
     prosesMultiTouchUnlock(sekarang);
@@ -2071,9 +3278,6 @@ static void Hook_CGameProcess()
     }
 }
 
-// =======================================================
-// 12. TITIK MASUK PLUGIN
-// =======================================================
 extern "C" void OnModLoad()
 {
     if (aml == nullptr) return;
@@ -2086,10 +3290,11 @@ extern "C" void OnModLoad()
     gPathLog = gPathConfigDir + "DffUnlock_log.txt";
     gPathRecon = gPathConfigDir + "DffUnlock_recon.txt";
 
-    tulisLog("=== DFF UNLOCK RECON v0.1 DIMUAT ===", true);
+    tulisLog("=== DFF UNLOCK v0.2 DIMUAT ===", true);
+    tulisRecon("=== DFF UNLOCK v0.2 DIAGNOSTIK ===", true);
     muatConfig(gPathIni);
     cekSemuaSlotAML();
-    jalankanProbeFolderUnprotected();
+    siapkanFolderOutput();
 
     if (!gCfg.aktif)
     {
@@ -2105,7 +3310,7 @@ extern "C" void OnModLoad()
         return;
     }
 
-    muatSimbolDasar(handle);
+    muatSimbolDasarDanExport(handle);
 
     std::uintptr_t addrProcess = cariSimbol(handle, "_ZN5CGame7ProcessEv");
     if (addrProcess == 0)
@@ -2117,11 +3322,10 @@ extern "C" void OnModLoad()
     bool ok = aml->Hook(
         reinterpret_cast<void*>(addrProcess),
         reinterpret_cast<void*>(Hook_CGameProcess),
-        reinterpret_cast<void**>(&Orig_CGameProcess)
-    );
+        reinterpret_cast<void**>(&Orig_CGameProcess));
     tulisLog((ok && Orig_CGameProcess != nullptr)
              ? "Hook CGame::Process() BERHASIL dipasang!"
              : "GAGAL memasang Hook CGame::Process().");
 
-    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock Recon v0.1 loaded.");
+    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.2 loaded.");
 }
