@@ -3,16 +3,19 @@
 #include <jni.h>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <link.h>
+#include <mutex>
 #include <string>
 #include <strings.h>
 #include <sys/stat.h>
@@ -38,12 +41,12 @@ static bool gBisaForeground = false;
 struct PengaturanDffUnlock
 {
     bool aktif = true;
-    bool selaluTampil = false;   // 0=kontekstual (naik/dekat kendaraan), 1=selalu muncul
-    float jarakDeteksi = 6.5f;   // radius deteksi kendaraan terdekat saat jalan kaki (meter)
+    bool selaluTampil = false; // 0=kontekstual (naik/dekat kendaraan), 1=selalu muncul
+    float jarakDeteksi = 6.5f; // radius deteksi kendaraan terdekat saat jalan kaki (meter)
     int lebarDp = 86;
     int tinggiDp = 40;
     int transparansi = 88;
-    int posX = -1;               // -1 = posisi otomatis
+    int posX = -1; // -1 = posisi otomatis
     int posY = -1;
 };
 
@@ -63,11 +66,24 @@ static std::string gWritableUnprotectedDir;
 static std::atomic<int> gTargetMode(0);
 static std::atomic<int> gTargetKind(0);
 static std::atomic<bool> gMintaRecon(false);
+static std::atomic<bool> gMintaVibro(false);
 static std::atomic<bool> gTombolDibuat(false);
 static std::atomic<bool> gTaskSedangJalan(false);
 static std::atomic<int> gLayarW(2400);
 static std::atomic<int> gLayarH(1080);
 static std::atomic<std::int64_t> gLastTouchHitMs(0);
+
+// Antrean toast aman lintas thread (dikuras di Java UI thread via JNI Toast)
+struct PesanToast
+{
+    std::string teks;
+    bool panjang = false;
+};
+
+static std::mutex gToastMutex;
+static std::deque<PesanToast> gAntreanToast;
+static std::atomic<bool> gAdaToastMenunggu(false);
+static constexpr std::size_t kMaxAntreanToast = 6;
 
 static int gUiModeApplied = -1;
 static int gReconCounter = 0;
@@ -83,6 +99,7 @@ static double gWaktuReconTerakhir = -10.0;
 // Referensi JNI (hanya disentuh di UI thread)
 static bool gPakaiWindowManager = false;
 static jobject gActivityRef = nullptr;
+static jobject gAppCtxRef = nullptr;
 static jobject gWmRef = nullptr;
 static jobject gContainerRef = nullptr;
 static jobject gBtnRef = nullptr;
@@ -207,7 +224,7 @@ enum VehKind : int
 };
 
 // =======================================================
-// 4. BANTUAN WAKTU, TEKS, MEMORI AMAN & LOG
+// 4. BANTUAN WAKTU, TEKS, MEMORI AMAN, LOG & TOAST JNI
 // =======================================================
 static double waktuSekarangDetik()
 {
@@ -313,7 +330,7 @@ static void hexDumpAman(const char* judul, std::uintptr_t addr, std::size_t len)
     for (std::size_t off = 0; off < len; off += 16)
     {
         char line[140];
-        int p = std::snprintf(line, sizeof(line), "  +%02zX: ", off);
+        int p = std::snprintf(line, sizeof(line), " +%02zX: ", off);
         for (std::size_t k = 0; k < 16 && (off + k) < len; ++k)
         {
             p += std::snprintf(line + p, sizeof(line) - static_cast<std::size_t>(p),
@@ -340,6 +357,106 @@ static bool cekErrorJNI(JNIEnv* env, const char* tahap)
     std::snprintf(buf, sizeof(buf), "JNI ERROR di tahap: %s", tahap);
     tulisLog(buf);
     return true;
+}
+
+static void antreToast(bool panjang, const char* fmt, ...)
+{
+    if (fmt == nullptr || fmt[0] == '\0') return;
+    char buf[256] = {};
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (buf[0] == '\0') return;
+
+    {
+        std::lock_guard<std::mutex> lock(gToastMutex);
+        if (gAntreanToast.size() >= kMaxAntreanToast)
+            gAntreanToast.pop_front();
+        PesanToast item;
+        item.teks = buf;
+        item.panjang = panjang;
+        gAntreanToast.push_back(item);
+    }
+    gAdaToastMenunggu.store(true);
+}
+
+static void tampilkanToastDiUI(JNIEnv* env, jobject ctx, const char* teks, bool panjang)
+{
+    if (env == nullptr || ctx == nullptr || teks == nullptr || teks[0] == '\0') return;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+
+    jclass clsToast = env->FindClass("android/widget/Toast");
+    if (cekErrorJNI(env, "FindClass Toast") || clsToast == nullptr)
+    {
+        if (clsToast != nullptr) env->DeleteLocalRef(clsToast);
+        return;
+    }
+
+    jmethodID midMakeText = env->GetStaticMethodID(
+        clsToast, "makeText",
+        "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"
+    );
+    jmethodID midShow = env->GetMethodID(clsToast, "show", "()V");
+    if (cekErrorJNI(env, "GetMethodID Toast") || midMakeText == nullptr || midShow == nullptr)
+    {
+        env->DeleteLocalRef(clsToast);
+        return;
+    }
+
+    jstring jTeks = env->NewStringUTF(teks);
+    if (cekErrorJNI(env, "NewStringUTF Toast") || jTeks == nullptr)
+    {
+        if (jTeks != nullptr) env->DeleteLocalRef(jTeks);
+        env->DeleteLocalRef(clsToast);
+        return;
+    }
+
+    jint durasi = panjang ? 1 : 0; // Toast.LENGTH_LONG / Toast.LENGTH_SHORT
+    jobject toastObj = env->CallStaticObjectMethod(clsToast, midMakeText, ctx, jTeks, durasi);
+    if (!cekErrorJNI(env, "Toast.makeText") && toastObj != nullptr)
+    {
+        env->CallVoidMethod(toastObj, midShow);
+        cekErrorJNI(env, "Toast.show");
+    }
+
+    if (toastObj != nullptr) env->DeleteLocalRef(toastObj);
+    env->DeleteLocalRef(jTeks);
+    env->DeleteLocalRef(clsToast);
+}
+
+static void kurasAntreanToastDiUI(JNIEnv* env, jobject fallbackCtx)
+{
+    if (env == nullptr || !gAdaToastMenunggu.load()) return;
+
+    std::deque<PesanToast> lokal;
+    {
+        std::lock_guard<std::mutex> lock(gToastMutex);
+        if (gAntreanToast.empty())
+        {
+            gAdaToastMenunggu.store(false);
+            return;
+        }
+        lokal.swap(gAntreanToast);
+        gAdaToastMenunggu.store(false);
+    }
+
+    jobject ctx = gAppCtxRef;
+    if (ctx == nullptr && aml != nullptr && gBisaCurrentActivity)
+        ctx = aml->GetCurrentActivity();
+    if (ctx == nullptr)
+        ctx = fallbackCtx;
+
+    if (ctx == nullptr)
+    {
+        tulisLog("TOAST DILEWATI: Context UI NULL.");
+        return;
+    }
+
+    for (std::size_t i = 0; i < lokal.size(); ++i)
+    {
+        tampilkanToastDiUI(env, ctx, lokal[i].teks.c_str(), lokal[i].panjang);
+    }
 }
 
 static void setTeksTombol(JNIEnv* env, jobject btn, const char* teks)
@@ -501,6 +618,7 @@ static void cekSemuaSlotAML()
     gBisaCurrentActivity = cekSatuSlot("GetCurrentActivity", total, &AmlCls::GetCurrentActivity);
     gBisaDisplayDPI = cekSatuSlot("GetDisplayDPI", total, &AmlCls::GetDisplayDPI);
     gBisaForeground = cekSatuSlot("IsAppInForeground", total, &AmlCls::IsAppInForeground);
+    tulisLog("TOAST_MODE: JNI android.widget.Toast (UI thread); aml->ShowToast() dinonaktifkan.");
 }
 
 // =======================================================
@@ -572,7 +690,7 @@ static void probeSatuFolder(const char* label, const std::string& dir, bool bole
             closedir(dp);
             if (!entries.empty())
             {
-                std::snprintf(line, sizeof(line), "    ISI(%d%s): %s",
+                std::snprintf(line, sizeof(line), " ISI(%d%s): %s",
                               count, (count >= 14) ? "+" : "", entries.c_str());
                 tulisRecon(line);
             }
@@ -611,7 +729,7 @@ static void jalankanProbeFolderUnprotected()
     tulisRecon(head);
     if (!gPathReconMirror.empty())
     {
-        std::snprintf(head, sizeof(head), "MIRROR RECON     : %s", gPathReconMirror.c_str());
+        std::snprintf(head, sizeof(head), "MIRROR RECON : %s", gPathReconMirror.c_str());
         tulisRecon(head);
     }
     tulisRecon("");
@@ -1122,7 +1240,7 @@ static void cetakStringsAsciiDariBuffer(const char* label, const unsigned char* 
     if (!hasil.empty())
     {
         char line[280];
-        std::snprintf(line, sizeof(line), "  %s: %s", label, hasil.c_str());
+        std::snprintf(line, sizeof(line), " %s: %s", label, hasil.c_str());
         tulisRecon(line);
     }
 }
@@ -1140,7 +1258,7 @@ static void dumpSnapshotEntity(void* ent, int mode, int kind, float dist, const 
 
     if (ent == nullptr)
     {
-        tulisRecon("  Target NULL (sedang tidak di dalam/dekat kendaraan).");
+        tulisRecon(" Target NULL (sedang tidak di dalam/dekat kendaraan).");
         return;
     }
 
@@ -1152,7 +1270,7 @@ static void dumpSnapshotEntity(void* ent, int mode, int kind, float dist, const 
         const char* sname = "(unknown)";
         if (dladdr(reinterpret_cast<void*>(stripTbiPtr(vptr)), &info) != 0 && info.dli_sname != nullptr)
             sname = info.dli_sname;
-        std::snprintf(head, sizeof(head), "  vptr=0x%llX sym=%s",
+        std::snprintf(head, sizeof(head), " vptr=0x%llX sym=%s",
                       static_cast<unsigned long long>(stripTbiPtr(vptr)), sname);
         tulisRecon(head);
     }
@@ -1160,12 +1278,12 @@ static void dumpSnapshotEntity(void* ent, int mode, int kind, float dist, const 
     CVector pos = {};
     if (bacaPosisiEntityAman(ent, &pos))
     {
-        std::snprintf(head, sizeof(head), "  pos=(%.2f, %.2f, %.2f)", pos.x, pos.y, pos.z);
+        std::snprintf(head, sizeof(head), " pos=(%.2f, %.2f, %.2f)", pos.x, pos.y, pos.z);
         tulisRecon(head);
     }
 
     // 1) Raw dump CEntity header 0x00..0x80
-    hexDumpAman("  CEntity", entAddr, 0x80);
+    hexDumpAman(" CEntity", entAddr, 0x80);
 
     // 2) Probe RpClump / m_pRwObject di ent+0x20
     std::uintptr_t rwObj = 0;
@@ -1176,11 +1294,11 @@ static void dumpSnapshotEntity(void* ent, int mode, int kind, float dist, const 
         if (bacaMemAman(rwClean, rwHdr, sizeof(rwHdr)))
         {
             std::snprintf(head, sizeof(head),
-                          "  m_pRwObject (ent+0x20)=0x%llX rwHdr=[%u,%u,%u,%u] (type=2 berarti RpClump)",
+                          " m_pRwObject (ent+0x20)=0x%llX rwHdr=[%u,%u,%u,%u] (type=2 berarti RpClump)",
                           static_cast<unsigned long long>(rwClean),
                           rwHdr[0], rwHdr[1], rwHdr[2], rwHdr[3]);
             tulisRecon(head);
-            hexDumpAman("  RpClump", rwClean, 0x60);
+            hexDumpAman(" RpClump", rwClean, 0x60);
         }
     }
 
@@ -1193,7 +1311,7 @@ static void dumpSnapshotEntity(void* ent, int mode, int kind, float dist, const 
         if (cmClean > 0x10000ULL && bacaMemAman(cmClean, &box, sizeof(box)))
         {
             std::snprintf(head, sizeof(head),
-                          "  ColModel=0x%llX min=(%.2f,%.2f,%.2f) max=(%.2f,%.2f,%.2f)",
+                          " ColModel=0x%llX min=(%.2f,%.2f,%.2f) max=(%.2f,%.2f,%.2f)",
                           static_cast<unsigned long long>(cmClean),
                           box.m_vecMin.x, box.m_vecMin.y, box.m_vecMin.z,
                           box.m_vecMax.x, box.m_vecMax.y, box.m_vecMax.z);
@@ -1205,7 +1323,7 @@ static void dumpSnapshotEntity(void* ent, int mode, int kind, float dist, const 
     unsigned char entBytes[0x60] = {};
     if (bacaMemAman(entAddr, entBytes, sizeof(entBytes)))
     {
-        tulisRecon("  Kandidat m_nModelIndex (rentang ID kendaraan 400..611):");
+        tulisRecon(" Kandidat m_nModelIndex (rentang ID kendaraan 400..611):");
         int ketemu = 0;
         for (std::size_t off = 0x24; off + 2 <= 0x54; off += 2)
         {
@@ -1240,7 +1358,7 @@ static void dumpSnapshotEntity(void* ent, int mode, int kind, float dist, const 
             }
 
             std::snprintf(head, sizeof(head),
-                          "    ent+0x%02zX => id=%u | modelInfo=0x%llX | stream[img=%u pos=%u sz=%u st=%u]",
+                          " ent+0x%02zX => id=%u | modelInfo=0x%llX | stream[img=%u pos=%u sz=%u st=%u]",
                           off, static_cast<unsigned>(id),
                           static_cast<unsigned long long>(miPtr),
                           static_cast<unsigned>(imgId), static_cast<unsigned>(cdPosn),
@@ -1254,12 +1372,12 @@ static void dumpSnapshotEntity(void* ent, int mode, int kind, float dist, const 
                 {
                     cetakStringsAsciiDariBuffer("MI_ASCII", miBuf, sizeof(miBuf));
                 }
-                hexDumpAman("  CVehicleModelInfo", miPtr, 0x80);
+                hexDumpAman(" CVehicleModelInfo", miPtr, 0x80);
             }
         }
         if (ketemu == 0)
         {
-            tulisRecon("    (tidak ada nilai 400..611 di ent+0x24..0x54 — cek hex CEntity di atas)");
+            tulisRecon(" (tidak ada nilai 400..611 di ent+0x24..0x54 -- cek hex CEntity di atas)");
         }
     }
 
@@ -1356,12 +1474,12 @@ static void terapkanModeTombolDiUI(JNIEnv* env, int mode)
         if (mode == 2)
         {
             isi = 0xD8241A0Au;
-            garis = 0xFFFBBF24u;      // amber = dekat kendaraan
+            garis = 0xFFFBBF24u; // amber = dekat kendaraan
         }
         else if (mode == 3)
         {
             isi = 0xD01E293Bu;
-            garis = 0xFF94A3B8u;      // slate = idle (SelaluTampil=1)
+            garis = 0xFF94A3B8u; // slate = idle (SelaluTampil=1)
             label = "IDLE";
         }
         setBackgroundTombol(env, gBtnRef, isi, garis, gTebalPxRuntime, gSudutPxRuntime);
@@ -1389,6 +1507,7 @@ static void bersihkanRefTombol(JNIEnv* env)
     if (gBtnWmParamsRef != nullptr) { env->DeleteGlobalRef(gBtnWmParamsRef); gBtnWmParamsRef = nullptr; }
     if (gWmRef != nullptr) { env->DeleteGlobalRef(gWmRef); gWmRef = nullptr; }
     if (gContainerRef != nullptr) { env->DeleteGlobalRef(gContainerRef); gContainerRef = nullptr; }
+    if (gAppCtxRef != nullptr) { env->DeleteGlobalRef(gAppCtxRef); gAppCtxRef = nullptr; }
     if (gActivityRef != nullptr) { env->DeleteGlobalRef(gActivityRef); gActivityRef = nullptr; }
     gPakaiWindowManager = false;
 }
@@ -1682,14 +1801,33 @@ static void buatTombolDiUI(void* /*data*/)
     if (berhasilWM || berhasilFL)
     {
         gActivityRef = env->NewGlobalRef(act);
+
+        // Simpan ApplicationContext untuk Toast JNI agar aman dari leak Activity
+        jclass clsCtx = env->FindClass("android/content/Context");
+        if (!cekErrorJNI(env, "FindClass Context") && clsCtx != nullptr)
+        {
+            jmethodID midGetAppCtx = env->GetMethodID(clsCtx, "getApplicationContext", "()Landroid/content/Context;");
+            if (!cekErrorJNI(env, "GetMethodID getApplicationContext") && midGetAppCtx != nullptr)
+            {
+                jobject appCtx = env->CallObjectMethod(act, midGetAppCtx);
+                if (!cekErrorJNI(env, "getApplicationContext") && appCtx != nullptr)
+                {
+                    if (gAppCtxRef != nullptr) env->DeleteGlobalRef(gAppCtxRef);
+                    gAppCtxRef = env->NewGlobalRef(appCtx);
+                    env->DeleteLocalRef(appCtx);
+                }
+            }
+            env->DeleteLocalRef(clsCtx);
+        }
+
         gTombolDibuat.store(true);
         terapkanModeTombolDiUI(env, gTargetMode.load());
         char buf[180];
         std::snprintf(buf, sizeof(buf), "Tombol UNLOCK siap! pos=(%d,%d) sz=%dx%d WM=%d",
                       targetX, targetY, wPx, hPx, berhasilWM ? 1 : 0);
         tulisLog(buf);
-        if (gBisaShowToast)
-            aml->ShowToast(false, "DffUnlock Recon v0.1 siap!");
+        antreToast(false, "DffUnlock Recon v0.1 siap!");
+        kurasAntreanToastDiUI(env, gActivityRef);
     }
     else
     {
@@ -1753,10 +1891,19 @@ static void sinkronKotakTombolDiUI(JNIEnv* env)
 static void pollTombolDiUI(void* /*data*/)
 {
     LepasTaskGuard lepas;
-    if (aml == nullptr || !gTombolDibuat.load() || gBtnRef == nullptr) return;
+    if (aml == nullptr || !gTombolDibuat.load()) return;
 
     JNIEnv* env = aml->GetJNIEnvironment();
-    if (env == nullptr || !gMidIsChecked || !gMidSetChecked) return;
+    if (env == nullptr) return;
+
+    // Eksekusi vibro & toast dari game thread di UI thread (tetap aktif walau tombol GONE)
+    if (gMintaVibro.exchange(false))
+    {
+        if (gBisaDoVibro) aml->DoVibro(25);
+    }
+    kurasAntreanToastDiUI(env, gActivityRef);
+
+    if (gBtnRef == nullptr || !gMidIsChecked || !gMidSetChecked) return;
 
     int mode = gTargetMode.load();
     if (mode != gUiModeApplied)
@@ -1829,7 +1976,7 @@ static void prosesMultiTouchUnlock(double sekarang)
                 {
                     gWaktuTouchTerakhir = sekarang;
                     gLastTouchHitMs.store(waktuSekarangMs());
-                    if (gBisaDoVibro) aml->DoVibro(25);
+                    gMintaVibro.store(true);
                     gMintaRecon.store(true);
                     tulisLog("TOMBOL UNLOCK DIKETUK (multi-touch)");
                 }
@@ -1891,17 +2038,14 @@ static void Hook_CGameProcess()
         float dist = -1.0f;
         void* ent = cariTargetKendaraan(&mode, &kind, &dist);
         dumpSnapshotEntity(ent, mode, kind, dist, "UNLOCK_TAP");
-        if (gBisaShowToast)
+        if (ent != nullptr)
         {
-            if (ent != nullptr)
-            {
-                aml->ShowToast(true, "Recon #%d [%s] -> DffUnlock_recon.txt",
-                               gReconCounter, namaJenisKendaraan(kind));
-            }
-            else
-            {
-                aml->ShowToast(false, "Tidak ada kendaraan dekat — recon kosong dicatat.");
-            }
+            antreToast(true, "Recon #%d [%s] -> DffUnlock_recon.txt",
+                       gReconCounter, namaJenisKendaraan(kind));
+        }
+        else
+        {
+            antreToast(false, "Tidak ada kendaraan dekat - recon kosong dicatat.");
         }
     }
 
