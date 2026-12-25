@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <link.h>
 #include <mutex>
 #include <pthread.h>
@@ -30,7 +31,7 @@
 #include <unistd.h>
 #include <vector>
 
-MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.2, Higokumaruu)
+MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.3, Higokumaruu)
 NEEDGAME(com.rockstargames.gtasa)
 
 // =======================================================
@@ -63,7 +64,16 @@ struct PengaturanDffUnlock
     bool stripJunkExt = true;
     bool stampRwVersion = true;
     bool simpanRaw = false;
-    bool injectNodeName = true;
+    bool injectNodeName = false;
+
+    // [Diag] v0.3
+    bool preFlightDump = true;
+    bool skipForAllAtomics = true;
+    bool dryRunStream = false;
+    int streamBackend = 0;    // 0=rwSTREAMCUSTOM (mmap), 1=rwSTREAMFILENAME (native), 2=_rwStreamInitialize (stack 512B)
+    bool breadcrumbFsync = true;
+    int maxWriteCalls = 200000;
+    int maxSkipCalls = 50000;
 };
 
 static PengaturanDffUnlock gCfg;
@@ -74,6 +84,10 @@ static std::string gPathLog;
 static std::string gPathRecon;
 static std::string gWritableUnprotectedDir;
 static std::string gPathOutDir;
+
+// Path statis fixed-buffer untuk breadcrumb & fault handler zero-malloc
+static char gPathLogCStr[512] = {};
+static char gPathReconCStr[512] = {};
 
 // =======================================================
 // 2. STATE RUNTIME, JNI OVERLAY & SINKRONISASI
@@ -161,7 +175,6 @@ struct LepasTaskGuard
 // =======================================================
 struct CVector { float x, y, z; };
 struct DffVec2 { float x, y; };
-struct KamuiColBox { CVector m_vecMin, m_vecMax; };
 
 enum RwStreamType : std::int32_t
 {
@@ -202,6 +215,7 @@ using FnTouchGetPos = DffVec2 (*)(int);
 using FnRwStreamOpen = void* (*)(RwStreamType, RwStreamAccessType, const void*);
 using FnRwStreamClose = std::int32_t (*)(void*, void*);
 using FnRwStreamInit = void* (*)(void*, std::int32_t, RwStreamType, RwStreamAccessType, const void*);
+using FnRwStreamWrite = void* (*)(void*, const void*, std::uint32_t);
 using FnRpClumpStreamWrite = void* (*)(void*, void*);
 using FnRpAtomicCB = void* (*)(void*, void*);
 using FnRpClumpForAllAtomics = void* (*)(void*, FnRpAtomicCB, void*);
@@ -222,11 +236,15 @@ static FnTouchGetPos gFnTouchGetPos = nullptr;
 static FnRwStreamOpen gFnRwStreamOpen = nullptr;
 static FnRwStreamClose gFnRwStreamClose = nullptr;
 static FnRwStreamInit gFnRwStreamInit = nullptr;
+static FnRwStreamWrite gFnRwStreamWrite = nullptr;
 static FnRpClumpStreamWrite gFnRpClumpStreamWrite = nullptr;
 static FnRpClumpForAllAtomics gFnRpClumpForAllAtomics = nullptr;
 static FnGetFrameNodeName gFnGetFrameNodeName = nullptr;
 static FnRpAnimFrameGetName gFnRpAnimFrameGetName = nullptr;
 static FnGetPipelineID gFnGetPipelineID = nullptr;
+
+static const char* gSymHitRwStreamClose = "none";
+static const char* gSymHitRwStreamWrite = "none";
 
 static std::uintptr_t gZtvAutomobile = 0;
 static std::uintptr_t gZtvVehicle = 0;
@@ -263,11 +281,11 @@ enum VehKind : int
 };
 
 // =======================================================
-// 4. BANTUAN WAKTU, TEKS, MEMORI AMAN, LOG & TOAST JNI
+// 4. BANTUAN ZERO-MALLOC (ASYNC-SIGNAL-SAFE), MEMORI AMAN & LOG
 // =======================================================
 static double waktuSekarangDetik()
 {
-    struct timespec ts;
+    struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
@@ -290,6 +308,192 @@ static int batasiInt(int v, int lo, int hi)
 static float batasiFloat(float v, float lo, float hi)
 {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static void salinCStrAman(char* dst, std::size_t dstSize, const char* src)
+{
+    if (dst == nullptr || dstSize == 0) return;
+    if (src == nullptr) { dst[0] = '\0'; return; }
+    std::size_t i = 0;
+    while (i + 1 < dstSize && src[i] != '\0')
+    {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+// Buffer formatter murni stack (tanpa malloc, tanpa snprintf, tanpa locale/float)
+struct StackBuf
+{
+    char* buf;
+    std::size_t cap;
+    std::size_t len;
+
+    StackBuf(char* b, std::size_t c) : buf(b), cap(c), len(0)
+    {
+        if (cap > 0) buf[0] = '\0';
+    }
+
+    void addChar(char c)
+    {
+        if (len + 1 < cap)
+        {
+            buf[len++] = c;
+            buf[len] = '\0';
+        }
+    }
+
+    void addStr(const char* s)
+    {
+        if (s == nullptr) { addStr("(null)"); return; }
+        while (*s != '\0' && len + 1 < cap)
+            buf[len++] = *s++;
+        if (cap > 0) buf[len] = '\0';
+    }
+
+    void addBytesHex(const unsigned char* data, std::size_t count, bool pakaiSpasi)
+    {
+        static const char kHex[] = "0123456789ABCDEF";
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            if (pakaiSpasi && i > 0) addChar(' ');
+            unsigned char b = data[i];
+            addChar(kHex[(b >> 4) & 0xFu]);
+            addChar(kHex[b & 0xFu]);
+        }
+    }
+
+    void addHexByte(unsigned char b)
+    {
+        static const char kHex[] = "0123456789ABCDEF";
+        addChar(kHex[(b >> 4) & 0xFu]);
+        addChar(kHex[b & 0xFu]);
+    }
+
+    void addHex64(std::uint64_t v, bool prefix0x = true)
+    {
+        static const char kHex[] = "0123456789ABCDEF";
+        if (prefix0x) { addChar('0'); addChar('x'); }
+        if (v == 0) { addChar('0'); return; }
+        char tmp[16];
+        int n = 0;
+        while (v != 0 && n < 16)
+        {
+            tmp[n++] = kHex[v & 0xFu];
+            v >>= 4;
+        }
+        while (n > 0) addChar(tmp[--n]);
+    }
+
+    void addU64(std::uint64_t v)
+    {
+        if (v == 0) { addChar('0'); return; }
+        char tmp[24];
+        int n = 0;
+        while (v != 0 && n < 24)
+        {
+            tmp[n++] = static_cast<char>('0' + (v % 10u));
+            v /= 10u;
+        }
+        while (n > 0) addChar(tmp[--n]);
+    }
+
+    void addU64Pad2(std::uint64_t v)
+    {
+        addChar(static_cast<char>('0' + ((v / 10u) % 10u)));
+        addChar(static_cast<char>('0' + (v % 10u)));
+    }
+
+    void addI64(std::int64_t v)
+    {
+        if (v < 0)
+        {
+            addChar('-');
+            std::uint64_t uv = static_cast<std::uint64_t>(-(v + 1)) + 1u;
+            addU64(uv);
+        }
+        else
+        {
+            addU64(static_cast<std::uint64_t>(v));
+        }
+    }
+
+    void addTimestampPrefix()
+    {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        std::uint64_t sec = (ts.tv_sec >= 0) ? static_cast<std::uint64_t>(ts.tv_sec) : 0u;
+        std::uint64_t cs = (ts.tv_nsec >= 0) ? (static_cast<std::uint64_t>(ts.tv_nsec) / 10000000u) : 0u;
+        if (cs > 99u) cs = 99u;
+        addChar('[');
+        addU64(sec);
+        addChar('.');
+        addU64Pad2(cs);
+        addStr("s] ");
+    }
+};
+
+static bool tulisAllFd(int fd, const char* data, std::size_t len)
+{
+    std::size_t off = 0;
+    while (off < len)
+    {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0)
+        {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        off += static_cast<std::size_t>(w);
+    }
+    return true;
+}
+
+static void tulisRawKePath(const char* path, const char* data, std::size_t len, bool timpaBaru, bool doFsync)
+{
+    if (path == nullptr || path[0] == '\0') return;
+    int flags = O_WRONLY | O_CREAT | (timpaBaru ? O_TRUNC : O_APPEND);
+    int fd = open(path, flags, 0664);
+    if (fd < 0) return;
+    if (len > 0 && data != nullptr)
+        (void)tulisAllFd(fd, data, len);
+    if (doFsync)
+        (void)fsync(fd);
+    close(fd);
+}
+
+static void tulisLogRawLine(const char* pesan, bool timpaBaru = false, bool forceFsync = true)
+{
+    if (gPathLogCStr[0] == '\0' || pesan == nullptr) return;
+    char line[512];
+    StackBuf sb(line, sizeof(line));
+    sb.addTimestampPrefix();
+    sb.addStr(pesan);
+    sb.addChar('\n');
+    tulisRawKePath(gPathLogCStr, sb.buf, sb.len, timpaBaru, forceFsync && gCfg.breadcrumbFsync);
+}
+
+static void tulisReconRawLine(const char* pesan, bool timpaBaru = false, bool forceFsync = true)
+{
+    if (gPathReconCStr[0] == '\0' || pesan == nullptr) return;
+    char line[512];
+    StackBuf sb(line, sizeof(line));
+    sb.addStr(pesan);
+    sb.addChar('\n');
+    tulisRawKePath(gPathReconCStr, sb.buf, sb.len, timpaBaru, forceFsync && gCfg.breadcrumbFsync);
+}
+
+// Kompatibilitas pemanggilan log normal
+static void tulisLog(const char* pesan, bool timpaBaru = false)
+{
+    tulisLogRawLine(pesan, timpaBaru, false);
+}
+
+static void tulisRecon(const char* pesan, bool timpaBaru = false)
+{
+    tulisReconRawLine(pesan, timpaBaru, false);
 }
 
 static std::string rapikanTeks(const std::string& teks)
@@ -366,14 +570,12 @@ static bool bacaCStrAman(std::uintptr_t addr, std::string* out, std::size_t maxL
     if (clean <= 0x10000ULL) return false;
     char buf[128] = {};
     if (maxLen >= sizeof(buf)) maxLen = sizeof(buf) - 1;
-    // Baca bertahap agar tidak melewati batas page jika string pendek
     std::size_t pos = 0;
     while (pos < maxLen)
     {
         std::size_t step = (maxLen - pos < 16) ? (maxLen - pos) : 16;
         if (!bacaMemAman(clean + pos, buf + pos, step))
         {
-            // Coba byte per byte pada ujung page
             for (std::size_t k = 0; k < step && pos + k < maxLen; ++k)
             {
                 unsigned char ch = 0;
@@ -401,6 +603,67 @@ static bool bacaCStrAman(std::uintptr_t addr, std::string* out, std::size_t maxL
     return true;
 }
 
+// Hex dump murni zero-malloc + 1x fsync per blok
+static void hexDumpZeroMalloc(const char* path, const char* judul, std::uintptr_t addr, std::size_t len)
+{
+    if (path == nullptr || path[0] == '\0' || judul == nullptr) return;
+    if (len > 256) len = 256;
+    std::uintptr_t clean = stripTbiPtr(addr);
+    unsigned char buf[256] = {};
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0664);
+    if (fd < 0) return;
+
+    char line[256];
+    if (clean <= 0x10000ULL || !bacaMemAman(clean, buf, len))
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr(judul);
+        sb.addStr(" @ ");
+        sb.addHex64(clean);
+        sb.addStr(" -> GAGAL BACA\n");
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+        if (gCfg.breadcrumbFsync) (void)fsync(fd);
+        close(fd);
+        return;
+    }
+
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr(judul);
+        sb.addStr(" @ ");
+        sb.addHex64(clean);
+        sb.addStr(" (");
+        sb.addU64(len);
+        sb.addStr(" byte):\n");
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+
+    for (std::size_t off = 0; off < len; off += 16)
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("  +");
+        sb.addHexByte(static_cast<unsigned char>(off));
+        sb.addStr(": ");
+        for (std::size_t k = 0; k < 16 && (off + k) < len; ++k)
+        {
+            sb.addHexByte(buf[off + k]);
+            sb.addChar(' ');
+        }
+        sb.addStr(" |");
+        for (std::size_t k = 0; k < 16 && (off + k) < len; ++k)
+        {
+            unsigned char c = buf[off + k];
+            sb.addChar((c >= 32 && c <= 126) ? static_cast<char>(c) : '.');
+        }
+        sb.addStr("|\n");
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+
+    if (gCfg.breadcrumbFsync) (void)fsync(fd);
+    close(fd);
+}
+
 static bool tulisFileBiner(const std::string& path, const void* data, std::size_t len, std::string* outErr)
 {
     FILE* f = std::fopen(path.c_str(), "wb");
@@ -421,60 +684,49 @@ static bool tulisFileBiner(const std::string& path, const void* data, std::size_
     return ok;
 }
 
-static void tulisBarisFile(const std::string& path, const char* pesan, bool timpaBaru)
+static bool bacaFileBiner(const char* path, std::size_t maxBytes, std::vector<std::uint8_t>* out, std::string* outErr)
 {
-    if (path.empty() || pesan == nullptr) return;
-    FILE* f = std::fopen(path.c_str(), timpaBaru ? "w" : "a");
-    if (f == nullptr) return;
-    std::fprintf(f, "%s\n", pesan);
-    std::fclose(f);
-}
-
-static void tulisLog(const char* pesan, bool timpaBaru = false)
-{
-    if (gPathLog.empty() || pesan == nullptr) return;
-    FILE* f = std::fopen(gPathLog.c_str(), timpaBaru ? "w" : "a");
-    if (f == nullptr) return;
-    std::fprintf(f, "[%.2fs] %s\n", waktuSekarangDetik(), pesan);
-    std::fclose(f);
-}
-
-static void tulisRecon(const char* pesan, bool timpaBaru = false)
-{
-    tulisBarisFile(gPathRecon, pesan, timpaBaru);
-}
-
-static void hexDumpAman(const std::string& path, const char* judul, std::uintptr_t addr, std::size_t len)
-{
-    if (len > 256) len = 256;
-    unsigned char buf[256] = {};
-    char head[180];
-    if (!bacaMemAman(addr, buf, len))
+    if (path == nullptr || out == nullptr) return false;
+    out->clear();
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
     {
-        std::snprintf(head, sizeof(head), "%s @ 0x%llX -> GAGAL BACA",
-                      judul, static_cast<unsigned long long>(stripTbiPtr(addr)));
-        tulisBarisFile(path, head, false);
-        return;
+        if (outErr != nullptr) *outErr = std::strerror(errno);
+        return false;
     }
-    std::snprintf(head, sizeof(head), "%s @ 0x%llX (%zu byte):",
-                  judul, static_cast<unsigned long long>(stripTbiPtr(addr)), len);
-    tulisBarisFile(path, head, false);
-    for (std::size_t off = 0; off < len; off += 16)
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 0)
     {
-        char line[140];
-        int p = std::snprintf(line, sizeof(line), "  +%02zX: ", off);
-        for (std::size_t k = 0; k < 16 && (off + k) < len; ++k)
-            p += std::snprintf(line + p, sizeof(line) - static_cast<std::size_t>(p), "%02X ", buf[off + k]);
-        p += std::snprintf(line + p, sizeof(line) - static_cast<std::size_t>(p), " |");
-        for (std::size_t k = 0; k < 16 && (off + k) < len; ++k)
+        if (outErr != nullptr) *outErr = std::strerror(errno);
+        close(fd);
+        return false;
+    }
+    std::size_t fsz = static_cast<std::size_t>(st.st_size);
+    if (fsz > maxBytes)
+    {
+        if (outErr != nullptr) *outErr = "File raw melebihi batas 32 MB.";
+        close(fd);
+        return false;
+    }
+    out->resize(fsz);
+    std::size_t off = 0;
+    while (off < fsz)
+    {
+        ssize_t r = read(fd, out->data() + off, fsz - off);
+        if (r < 0)
         {
-            unsigned char c = buf[off + k];
-            line[p++] = (c >= 32 && c <= 126) ? static_cast<char>(c) : '.';
+            if (errno == EINTR) continue;
+            if (outErr != nullptr) *outErr = std::strerror(errno);
+            close(fd);
+            out->clear();
+            return false;
         }
-        line[p++] = '|';
-        line[p] = '\0';
-        tulisBarisFile(path, line, false);
+        if (r == 0) break;
+        off += static_cast<std::size_t>(r);
     }
+    out->resize(off);
+    close(fd);
+    return true;
 }
 
 static bool cekErrorJNI(JNIEnv* env, const char* tahap)
@@ -619,10 +871,24 @@ static void buatConfigBawaan(const std::string& pathIni)
                  gCfg.aktif ? 1 : 0, gCfg.selaluTampil ? 1 : 0, gCfg.jarakDeteksi);
     std::fprintf(f, "[Tombol]\nLebarDp=%d\nTinggiDp=%d\nTransparansi=%d\nPosX=%d\nPosY=%d\n\n",
                  gCfg.lebarDp, gCfg.tinggiDp, gCfg.transparansi, gCfg.posX, gCfg.posY);
-    std::fprintf(f, "[Export]\nSumberClump=%d\nBinMeshTriList=%d\nStripJunkExt=%d\nStampRwVersion=%d\nSimpanRaw=%d\nInjectNodeName=%d\n",
+    std::fprintf(f, "[Export]\nSumberClump=%d\nBinMeshTriList=%d\nStripJunkExt=%d\nStampRwVersion=%d\nSimpanRaw=%d\nInjectNodeName=%d\n\n",
                  gCfg.sumberClump, gCfg.binMeshTriList ? 1 : 0, gCfg.stripJunkExt ? 1 : 0,
                  gCfg.stampRwVersion ? 1 : 0, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0);
+    std::fprintf(f, "[Diag]\nPreFlightDump=%d\nSkipForAllAtomics=%d\nDryRunStream=%d\nStreamBackend=%d\nBreadcrumbFsync=%d\nMaxWriteCalls=%d\nMaxSkipCalls=%d\n",
+                 gCfg.preFlightDump ? 1 : 0, gCfg.skipForAllAtomics ? 1 : 0, gCfg.dryRunStream ? 1 : 0,
+                 gCfg.streamBackend, gCfg.breadcrumbFsync ? 1 : 0, gCfg.maxWriteCalls, gCfg.maxSkipCalls);
     std::fclose(f);
+}
+
+static void terapkanKeyDiag(const std::string& k, const std::string& v)
+{
+    if (k == "PreFlightDump") gCfg.preFlightDump = (std::atoi(v.c_str()) != 0);
+    else if (k == "SkipForAllAtomics") gCfg.skipForAllAtomics = (std::atoi(v.c_str()) != 0);
+    else if (k == "DryRunStream") gCfg.dryRunStream = (std::atoi(v.c_str()) != 0);
+    else if (k == "StreamBackend") gCfg.streamBackend = batasiInt(std::atoi(v.c_str()), 0, 2);
+    else if (k == "BreadcrumbFsync") gCfg.breadcrumbFsync = (std::atoi(v.c_str()) != 0);
+    else if (k == "MaxWriteCalls") gCfg.maxWriteCalls = batasiInt(std::atoi(v.c_str()), 1000, 5000000);
+    else if (k == "MaxSkipCalls") gCfg.maxSkipCalls = batasiInt(std::atoi(v.c_str()), 1000, 1000000);
 }
 
 static void muatConfig(const std::string& pathIni)
@@ -631,6 +897,7 @@ static void muatConfig(const std::string& pathIni)
     if (f == nullptr)
     {
         buatConfigBawaan(pathIni);
+        gAlphaSiap = static_cast<float>(gCfg.transparansi) / 100.0f;
         return;
     }
     char buf[256];
@@ -671,6 +938,11 @@ static void muatConfig(const std::string& pathIni)
             else if (k == "StampRwVersion") gCfg.stampRwVersion = (std::atoi(v.c_str()) != 0);
             else if (k == "SimpanRaw") gCfg.simpanRaw = (std::atoi(v.c_str()) != 0);
             else if (k == "InjectNodeName") gCfg.injectNodeName = (std::atoi(v.c_str()) != 0);
+            else terapkanKeyDiag(k, v);
+        }
+        else if (sec == "Diag")
+        {
+            terapkanKeyDiag(k, v);
         }
     }
     std::fclose(f);
@@ -809,14 +1081,53 @@ static void cekSemuaSlotAML()
 }
 
 // =======================================================
-// 7. RESOLUSI SIMBOL & TABEL libGTASA.SO
+// 7. RESOLUSI SIMBOL, OFFSET RELATIF & TABEL libGTASA.SO
 // =======================================================
 static std::uintptr_t cariSimbol(void* handle, const char* nama)
 {
-    if (handle == nullptr || nama == nullptr || aml == nullptr) return 0;
-    return aml->GetSym(handle, nama);
+    if (handle == nullptr || nama == nullptr) return 0;
+    std::uintptr_t addr = (aml != nullptr) ? aml->GetSym(handle, nama) : 0;
+    if (addr == 0) addr = reinterpret_cast<std::uintptr_t>(dlsym(handle, nama));
+    return addr;
 }
 
+static void logOffsetSimbolRW(const char* label, const char* queryName, std::uintptr_t addr)
+{
+    char buf[320];
+    StackBuf sb(buf, sizeof(buf));
+    sb.addStr("SYM ");
+    sb.addStr(label);
+    sb.addStr(" q=");
+    sb.addStr(queryName);
+    sb.addStr(" addr=");
+    sb.addHex64(stripTbiPtr(addr));
+
+    if (addr != 0)
+    {
+        std::uintptr_t clean = stripTbiPtr(addr);
+        if (gLibGtasaBase != 0 && clean >= gLibGtasaBase)
+        {
+            sb.addStr(" off=+");
+            sb.addHex64(clean - gLibGtasaBase);
+        }
+        Dl_info di{};
+        if (dladdr(reinterpret_cast<void*>(clean), &di) != 0)
+        {
+            sb.addStr(" dl=");
+            sb.addStr((di.dli_sname != nullptr) ? di.dli_sname : "(no_sname)");
+            if (di.dli_saddr != nullptr)
+            {
+                std::uintptr_t saddr = stripTbiPtr(reinterpret_cast<std::uintptr_t>(di.dli_saddr));
+                if (gLibGtasaBase != 0 && saddr >= gLibGtasaBase)
+                {
+                    sb.addStr(" sOff=+");
+                    sb.addHex64(saddr - gLibGtasaBase);
+                }
+            }
+        }
+    }
+    tulisLogRawLine(sb.buf, false, false);
+}
 
 static bool cekPasanganModelInfoTable(std::uintptr_t tableAddr)
 {
@@ -926,10 +1237,35 @@ static void muatSimbolDasarDanExport(void* handle)
 
     gFnRwStreamOpen = reinterpret_cast<FnRwStreamOpen>(
         cariSimbol(handle, "_Z12RwStreamOpen12RwStreamType18RwStreamAccessTypePKv"));
-    gFnRwStreamClose = reinterpret_cast<FnRwStreamClose>(
-    cariSimbol(handle, "_Z13RwStreamCloseP8RwStreamPv"));
+
+    // Prioritaskan mangling baku ABI (_Z13, panjang "RwStreamClose"=13), fallback ke _Z14 (v0.2)
+    std::uintptr_t addrClose = cariSimbol(handle, "_Z13RwStreamCloseP8RwStreamPv");
+    if (addrClose != 0)
+    {
+        gSymHitRwStreamClose = "_Z13RwStreamCloseP8RwStreamPv";
+    }
+    else
+    {
+        addrClose = cariSimbol(handle, "_Z14RwStreamCloseP8RwStreamPv");
+        gSymHitRwStreamClose = (addrClose != 0) ? "_Z14RwStreamCloseP8RwStreamPv" : "none";
+    }
+    gFnRwStreamClose = reinterpret_cast<FnRwStreamClose>(addrClose);
+
     gFnRwStreamInit = reinterpret_cast<FnRwStreamInit>(
         cariSimbol(handle, "_Z19_rwStreamInitializeP8RwStreami12RwStreamType18RwStreamAccessTypePKv"));
+
+    std::uintptr_t addrWrite = cariSimbol(handle, "_Z13RwStreamWriteP8RwStreamPKvj");
+    if (addrWrite != 0)
+    {
+        gSymHitRwStreamWrite = "_Z13RwStreamWriteP8RwStreamPKvj";
+    }
+    else
+    {
+        addrWrite = cariSimbol(handle, "_Z13RwStreamWriteP8RwStreamPKvm");
+        gSymHitRwStreamWrite = (addrWrite != 0) ? "_Z13RwStreamWriteP8RwStreamPKvm" : "none";
+    }
+    gFnRwStreamWrite = reinterpret_cast<FnRwStreamWrite>(addrWrite);
+
     gFnRpClumpStreamWrite = reinterpret_cast<FnRpClumpStreamWrite>(
         cariSimbol(handle, "_Z18RpClumpStreamWriteP7RpClumpP8RwStream"));
     gFnRpClumpForAllAtomics = reinterpret_cast<FnRpClumpForAllAtomics>(
@@ -953,12 +1289,38 @@ static void muatSimbolDasarDanExport(void* handle)
     gZtvTrailer = cariSimbol(handle, "_ZTV8CTrailer");
     gZtvQuad = cariSimbol(handle, "_ZTV9CQuadBike");
 
-    if (gZtvAutomobile != 0)
+    std::uintptr_t probeBase = gZtvAutomobile ? gZtvAutomobile : reinterpret_cast<std::uintptr_t>(gFnRpClumpStreamWrite);
+    if (probeBase != 0)
     {
         Dl_info di{};
-        if (dladdr(reinterpret_cast<void*>(gZtvAutomobile), &di) != 0 && di.dli_fbase != nullptr)
-            gLibGtasaBase = reinterpret_cast<std::uintptr_t>(di.dli_fbase);
+        if (dladdr(reinterpret_cast<void*>(stripTbiPtr(probeBase)), &di) != 0 && di.dli_fbase != nullptr)
+            gLibGtasaBase = stripTbiPtr(reinterpret_cast<std::uintptr_t>(di.dli_fbase));
     }
+
+    char baseLine[128];
+    StackBuf bsb(baseLine, sizeof(baseLine));
+    bsb.addStr("LIBGTASA_BASE=");
+    bsb.addHex64(gLibGtasaBase);
+    tulisLogRawLine(bsb.buf, false, false);
+
+    logOffsetSimbolRW("RpClumpStreamWrite", "_Z18RpClumpStreamWriteP7RpClumpP8RwStream",
+                      reinterpret_cast<std::uintptr_t>(gFnRpClumpStreamWrite));
+    logOffsetSimbolRW("RwStreamOpen", "_Z12RwStreamOpen12RwStreamType18RwStreamAccessTypePKv",
+                      reinterpret_cast<std::uintptr_t>(gFnRwStreamOpen));
+    logOffsetSimbolRW("RwStreamClose", gSymHitRwStreamClose,
+                      reinterpret_cast<std::uintptr_t>(gFnRwStreamClose));
+    logOffsetSimbolRW("_rwStreamInitialize", "_Z19_rwStreamInitializeP8RwStreami12RwStreamType18RwStreamAccessTypePKv",
+                      reinterpret_cast<std::uintptr_t>(gFnRwStreamInit));
+    logOffsetSimbolRW("RwStreamWrite", gSymHitRwStreamWrite,
+                      reinterpret_cast<std::uintptr_t>(gFnRwStreamWrite));
+    logOffsetSimbolRW("RpClumpForAllAtomics", "_Z20RpClumpForAllAtomicsP7RpClumpPFP8RpAtomicS2_PvES3_",
+                      reinterpret_cast<std::uintptr_t>(gFnRpClumpForAllAtomics));
+    logOffsetSimbolRW("GetFrameNodeName", "_Z16GetFrameNodeNameP7RwFrame",
+                      reinterpret_cast<std::uintptr_t>(gFnGetFrameNodeName));
+    logOffsetSimbolRW("RpAnimBlendFrameGetName", "_Z23RpAnimBlendFrameGetNameP7RwFrame",
+                      reinterpret_cast<std::uintptr_t>(gFnRpAnimFrameGetName));
+    logOffsetSimbolRW("GetPipelineID", "_Z13GetPipelineIDP8RpAtomic",
+                      reinterpret_cast<std::uintptr_t>(gFnGetPipelineID));
 
     char buf[260];
     std::snprintf(buf, sizeof(buf),
@@ -970,12 +1332,21 @@ static void muatSimbolDasarDanExport(void* handle)
     tulisLog(buf);
 
     std::snprintf(buf, sizeof(buf),
-                  "EXPORT_SYM clumpW=%d stOpen=%d stClose=%d stInit=%d forAtom=%d nodeName=%d animName=%d pipeId=%d",
+                  "EXPORT_SYM clumpW=%d stOpen=%d stClose=%d stInit=%d stWrite=%d forAtom=%d nodeName=%d animName=%d pipeId=%d",
                   gFnRpClumpStreamWrite != nullptr, gFnRwStreamOpen != nullptr,
                   gFnRwStreamClose != nullptr, gFnRwStreamInit != nullptr,
-                  gFnRpClumpForAllAtomics != nullptr, gFnGetFrameNodeName != nullptr,
-                  gFnRpAnimFrameGetName != nullptr, gFnGetPipelineID != nullptr);
+                  gFnRwStreamWrite != nullptr, gFnRpClumpForAllAtomics != nullptr,
+                  gFnGetFrameNodeName != nullptr, gFnRpAnimFrameGetName != nullptr,
+                  gFnGetPipelineID != nullptr);
     tulisLog(buf);
+
+    std::snprintf(buf, sizeof(buf),
+                  "DIAG_CFG PreFlight=%d SkipForAll=%d DryRun=%d Backend=%d Fsync=%d MaxW=%d MaxSkip=%d Sumber=%d Raw=%d Inject=%d",
+                  gCfg.preFlightDump ? 1 : 0, gCfg.skipForAllAtomics ? 1 : 0,
+                  gCfg.dryRunStream ? 1 : 0, gCfg.streamBackend,
+                  gCfg.breadcrumbFsync ? 1 : 0, gCfg.maxWriteCalls, gCfg.maxSkipCalls,
+                  gCfg.sumberClump, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0);
+    tulisLogRawLine(buf, false, true);
 }
 
 // =======================================================
@@ -1113,28 +1484,40 @@ struct InfoTargetVeh
     std::uint8_t streamState = 255;
 };
 
-static bool cekClumpValid(std::uintptr_t clumpRaw, std::uintptr_t* outClean, std::uintptr_t* outRootFrame, bool* outHasAtomics)
+static bool cekClumpValid(std::uintptr_t clumpRaw, std::uintptr_t* outClean,
+                          std::uintptr_t* outRootFrame, bool* outHasAtomics,
+                          unsigned char* outHdr32, std::uintptr_t* outAtomNext, std::uintptr_t* outAtomPrev)
 {
     if (outClean != nullptr) *outClean = 0;
     if (outRootFrame != nullptr) *outRootFrame = 0;
     if (outHasAtomics != nullptr) *outHasAtomics = false;
+    if (outAtomNext != nullptr) *outAtomNext = 0;
+    if (outAtomPrev != nullptr) *outAtomPrev = 0;
+    if (outHdr32 != nullptr) std::memset(outHdr32, 0, 0x20);
 
     std::uintptr_t clean = stripTbiPtr(clumpRaw);
     if (clean <= 0x10000ULL || (clean & 7u) != 0) return false;
 
     unsigned char hdr[0x20] = {};
     if (!bacaMemAman(clean, hdr, sizeof(hdr))) return false;
-    if (hdr[0] != 2) return false; // rwTYPE_CLUMP = 2
+    if (outHdr32 != nullptr) std::memcpy(outHdr32, hdr, 0x20);
 
-    std::uintptr_t parent = 0, atomNext = 0;
+    std::uintptr_t parent = 0, atomNext = 0, atomPrev = 0;
     std::memcpy(&parent, hdr + 0x08, sizeof(parent));
     std::memcpy(&atomNext, hdr + 0x10, sizeof(atomNext));
+    std::memcpy(&atomPrev, hdr + 0x18, sizeof(atomPrev));
     parent = stripTbiPtr(parent);
     atomNext = stripTbiPtr(atomNext);
+    atomPrev = stripTbiPtr(atomPrev);
 
-    bool hasAtom = (atomNext > 0x10000ULL && atomNext != clean + 0x10);
     if (outClean != nullptr) *outClean = clean;
     if (outRootFrame != nullptr) *outRootFrame = parent;
+    if (outAtomNext != nullptr) *outAtomNext = atomNext;
+    if (outAtomPrev != nullptr) *outAtomPrev = atomPrev;
+
+    if (hdr[0] != 2) return false; // rwTYPE_CLUMP = 2
+
+    bool hasAtom = (atomNext > 0x10000ULL && atomNext != clean + 0x10);
     if (outHasAtomics != nullptr) *outHasAtomics = hasAtom;
     return true;
 }
@@ -1163,10 +1546,9 @@ static bool validasiKandidatModelInfo(std::uint16_t id, std::uintptr_t colAddr, 
     if (vt <= 0x10000ULL) return false;
 
     bool colCocok = (colAddr != 0 && miCol == colAddr);
-    bool rwValid = cekClumpValid(miRw, nullptr, nullptr, nullptr);
+    bool rwValid = cekClumpValid(miRw, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     if (!colCocok && !rwValid) return false;
 
-    // Nama model di +0x0C..+0x20
     std::string mname;
     for (std::size_t i = 0x0C; i < 0x20 && mb[i] != 0; ++i)
     {
@@ -1205,7 +1587,6 @@ static InfoTargetVeh kumpulkanInfoTarget(void* ent)
     if (bacaMemAman(info.entAddr + 0x20, &rwRaw, sizeof(rwRaw)))
         info.instanceClump = stripTbiPtr(rwRaw);
 
-    // Offset terkonfirmasi dari RECON #1: CEntity::m_nModelIndex = ent+0x32 (kompatibel limit adjuster > 611)
     std::uint16_t idDirect = 0;
     bool ketemu = false;
     if (bacaMemAman(info.entAddr + 0x32, &idDirect, sizeof(idDirect)))
@@ -1215,7 +1596,6 @@ static InfoTargetVeh kumpulkanInfoTarget(void* ent)
         if (ketemu) info.modelId = idDirect;
     }
 
-    // Fallback scan ent+0x24..0x54 jika ent+0x32 belum cocok
     if (!ketemu)
     {
         unsigned char eb[0x60] = {};
@@ -1251,7 +1631,7 @@ static InfoTargetVeh kumpulkanInfoTarget(void* ent)
 }
 
 // =======================================================
-// 9. SIGNAL-SAFE RpClumpStreamWrite (rwSTREAMCUSTOM + mmap)
+// 9. SIGNAL-SAFE & ISOLASI STREAM (v0.3)
 // =======================================================
 struct MemStreamState
 {
@@ -1259,37 +1639,228 @@ struct MemStreamState
     std::size_t cap = 0;
     std::size_t pos = 0;
     bool overflow = false;
+    bool hitWriteLimit = false;
+    bool hitSkipLimit = false;
+    bool hitZeroWriteLimit = false;
+    bool hitZeroSkipLimit = false;
+    std::uint64_t writeCalls = 0;
+    std::uint64_t skipCalls = 0;
+    std::uint64_t readCalls = 0;
+    std::uint64_t closeCalls = 0;
+    std::uint64_t zeroWriteCalls = 0;
+    std::uint64_t zeroSkipCalls = 0;
+    std::uint32_t lastWriteLen = 0;
+    std::uint32_t lastSkipOffset = 0;
+    std::size_t lastWriteSnapLen = 0;
+    unsigned char lastWriteBytes[16] = {};
 };
 
-static std::int32_t memStreamClose(void*) { return 1; }
-static std::uint32_t memStreamRead(void*, void*, std::uint32_t) { return 0; }
+static MemStreamState gMemSt{};
+
+static void resetMemStreamState(unsigned char* data, std::size_t cap)
+{
+    gMemSt.data = data;
+    gMemSt.cap = cap;
+    gMemSt.pos = 0;
+    gMemSt.overflow = false;
+    gMemSt.hitWriteLimit = false;
+    gMemSt.hitSkipLimit = false;
+    gMemSt.hitZeroWriteLimit = false;
+    gMemSt.hitZeroSkipLimit = false;
+    gMemSt.writeCalls = 0;
+    gMemSt.skipCalls = 0;
+    gMemSt.readCalls = 0;
+    gMemSt.closeCalls = 0;
+    gMemSt.zeroWriteCalls = 0;
+    gMemSt.zeroSkipCalls = 0;
+    gMemSt.lastWriteLen = 0;
+    gMemSt.lastSkipOffset = 0;
+    gMemSt.lastWriteSnapLen = 0;
+    std::memset(gMemSt.lastWriteBytes, 0, sizeof(gMemSt.lastWriteBytes));
+}
+
+static void logSnapshotMemStream(const char* tag)
+{
+    char line[384];
+    StackBuf sb(line, sizeof(line));
+    sb.addStr(tag);
+    sb.addStr(" pos=");
+    sb.addU64(gMemSt.pos);
+    sb.addStr(" wCalls=");
+    sb.addU64(gMemSt.writeCalls);
+    sb.addStr(" sCalls=");
+    sb.addU64(gMemSt.skipCalls);
+    sb.addStr(" zW=");
+    sb.addU64(gMemSt.zeroWriteCalls);
+    sb.addStr(" zS=");
+    sb.addU64(gMemSt.zeroSkipCalls);
+    sb.addStr(" rCalls=");
+    sb.addU64(gMemSt.readCalls);
+    sb.addStr(" cCalls=");
+    sb.addU64(gMemSt.closeCalls);
+    sb.addStr(" lastWLen=");
+    sb.addU64(gMemSt.lastWriteLen);
+    if (gMemSt.lastWriteSnapLen > 0)
+    {
+        sb.addStr(" lastHex=");
+        sb.addBytesHex(gMemSt.lastWriteBytes, gMemSt.lastWriteSnapLen, false);
+    }
+    tulisLogRawLine(sb.buf, false, true);
+}
+
+static std::int32_t memStreamClose(void* user)
+{
+    MemStreamState* st = static_cast<MemStreamState*>(user);
+    if (st != nullptr) ++st->closeCalls;
+    tulisLogRawLine("CB memStreamClose dipanggil", false, true);
+    return 1;
+}
+
+static std::uint32_t memStreamRead(void* user, void*, std::uint32_t len)
+{
+    MemStreamState* st = static_cast<MemStreamState*>(user);
+    if (st != nullptr) ++st->readCalls;
+    char line[128];
+    StackBuf sb(line, sizeof(line));
+    sb.addStr("CB memStreamRead (tak terduga) len=");
+    sb.addU64(len);
+    tulisLogRawLine(sb.buf, false, true);
+    return 0;
+}
 
 static std::int32_t memStreamWrite(void* user, const void* buf, std::uint32_t len)
 {
     MemStreamState* st = static_cast<MemStreamState*>(user);
-    if (st == nullptr || st->data == nullptr || buf == nullptr) return 0;
-    if (len == 0) return 1;
+    if (st == nullptr || st->data == nullptr || buf == nullptr)
+    {
+        tulisLogRawLine("CB memStreamWrite NULL ARG", false, true);
+        return 0;
+    }
+
+    ++st->writeCalls;
+    std::uint64_t limW = static_cast<std::uint64_t>(gCfg.maxWriteCalls);
+    if (st->writeCalls > limW)
+    {
+        st->hitWriteLimit = true;
+        logSnapshotMemStream("CB memStreamWrite BATAS CALL TERCAPAI");
+        return 0;
+    }
+
+    if (len == 0)
+    {
+        ++st->zeroWriteCalls;
+        if (st->zeroWriteCalls <= 3 || st->zeroWriteCalls == 1000)
+            logSnapshotMemStream("CB memStreamWrite len=0");
+        if (st->zeroWriteCalls > 1000)
+        {
+            st->hitZeroWriteLimit = true;
+            logSnapshotMemStream("CB memStreamWrite BATAS ZERO-LEN");
+            return 0;
+        }
+        return 1;
+    }
+
     if (static_cast<std::size_t>(len) > st->cap - st->pos)
     {
         st->overflow = true;
+        char line[160];
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("CB memStreamWrite OVERFLOW req=");
+        sb.addU64(len);
+        sb.addStr(" pos=");
+        sb.addU64(st->pos);
+        sb.addStr(" cap=");
+        sb.addU64(st->cap);
+        tulisLogRawLine(sb.buf, false, true);
         return 0;
     }
+
     std::memcpy(st->data + st->pos, buf, len);
     st->pos += len;
+    st->lastWriteLen = len;
+    st->lastWriteSnapLen = (len < sizeof(st->lastWriteBytes)) ? len : sizeof(st->lastWriteBytes);
+    std::memcpy(st->lastWriteBytes, buf, st->lastWriteSnapLen);
+
+    if (st->writeCalls <= 3 || (st->writeCalls % 1000u) == 0u)
+    {
+        char line[220];
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("CB memStreamWrite #");
+        sb.addU64(st->writeCalls);
+        sb.addStr(" len=");
+        sb.addU64(len);
+        sb.addStr(" pos=");
+        sb.addU64(st->pos);
+        sb.addStr(" hex=");
+        sb.addBytesHex(st->lastWriteBytes, st->lastWriteSnapLen, false);
+        tulisLogRawLine(sb.buf, false, true);
+    }
     return 1;
 }
 
 static std::int32_t memStreamSkip(void* user, std::uint32_t offset)
 {
     MemStreamState* st = static_cast<MemStreamState*>(user);
-    if (st == nullptr || st->data == nullptr) return 0;
+    if (st == nullptr || st->data == nullptr)
+    {
+        tulisLogRawLine("CB memStreamSkip NULL ARG", false, true);
+        return 0;
+    }
+
+    ++st->skipCalls;
+    std::uint64_t limS = static_cast<std::uint64_t>(gCfg.maxSkipCalls);
+    if (st->skipCalls > limS)
+    {
+        st->hitSkipLimit = true;
+        logSnapshotMemStream("CB memStreamSkip BATAS CALL TERCAPAI");
+        return 0;
+    }
+
+    if (offset == 0)
+    {
+        ++st->zeroSkipCalls;
+        if (st->zeroSkipCalls <= 3 || st->zeroSkipCalls == 1000)
+            logSnapshotMemStream("CB memStreamSkip offset=0");
+        if (st->zeroSkipCalls > 1000)
+        {
+            st->hitZeroSkipLimit = true;
+            logSnapshotMemStream("CB memStreamSkip BATAS ZERO-SKIP");
+            return 0;
+        }
+        return 1;
+    }
+
     if (static_cast<std::size_t>(offset) > st->cap - st->pos)
     {
         st->overflow = true;
+        char line[160];
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("CB memStreamSkip OVERFLOW req=");
+        sb.addU64(offset);
+        sb.addStr(" pos=");
+        sb.addU64(st->pos);
+        sb.addStr(" cap=");
+        sb.addU64(st->cap);
+        tulisLogRawLine(sb.buf, false, true);
         return 0;
     }
+
     std::memset(st->data + st->pos, 0, offset);
     st->pos += offset;
+    st->lastSkipOffset = offset;
+
+    if (st->skipCalls <= 3 || (st->skipCalls % 1000u) == 0u)
+    {
+        char line[160];
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("CB memStreamSkip #");
+        sb.addU64(st->skipCalls);
+        sb.addStr(" off=");
+        sb.addU64(offset);
+        sb.addStr(" pos=");
+        sb.addU64(st->pos);
+        tulisLogRawLine(sb.buf, false, true);
+    }
     return 1;
 }
 
@@ -1297,6 +1868,7 @@ static sigjmp_buf sGuardEnv;
 static volatile sig_atomic_t sGuardAktif = 0;
 static volatile sig_atomic_t sGuardSigNum = 0;
 static volatile std::uintptr_t sGuardFaultAddr = 0;
+static const char* volatile sGuardStage = "none";
 static pthread_t sGuardTid{};
 static struct sigaction sOldSegv{};
 static struct sigaction sOldBus{};
@@ -1322,10 +1894,11 @@ static void guardSigHandler(int sig, siginfo_t* info, void* ctx)
     }
 }
 
-static void pasangGuardSinyal()
+static void pasangGuardSinyal(const char* stage)
 {
     sGuardSigNum = 0;
     sGuardFaultAddr = 0;
+    sGuardStage = (stage != nullptr) ? stage : "unknown";
     sGuardTid = pthread_self();
 
     struct sigaction sa{};
@@ -1344,11 +1917,194 @@ static void lepasGuardSinyal()
     sigaction(SIGBUS, &sOldBus, nullptr);
 }
 
+static void logFaultZeroMalloc()
+{
+    char line[256];
+    StackBuf sb(line, sizeof(line));
+    sb.addStr("FAULT stage=");
+    sb.addStr(sGuardStage);
+    sb.addStr(" sig=");
+    sb.addI64(static_cast<std::int64_t>(sGuardSigNum));
+    sb.addStr(" faultAddr=");
+    sb.addHex64(stripTbiPtr(sGuardFaultAddr));
+    tulisLogRawLine(sb.buf, false, true);
+    tulisReconRawLine(sb.buf, false, true);
+    logSnapshotMemStream("FAULT_STREAM_STATE");
+}
+
+// Walk manual atomicList (clump+0x10) dengan bacaMemAman + deteksi siklus pointer
+struct AtomicWalkReport
+{
+    int count = 0;
+    bool hasCycle = false;
+    bool badRead = false;
+    bool badPrevLink = false;
+    bool truncated = false;
+    std::uintptr_t rootLinkAddr = 0;
+    std::uintptr_t headNext = 0;
+    std::uintptr_t headPrev = 0;
+    std::uintptr_t firstLink = 0;
+    std::uintptr_t linkAddrs[512] = {};
+    unsigned char firstCand58Type = 0xFF;
+    unsigned char firstCand60Type = 0xFF;
+};
+
+static AtomicWalkReport inspectAtomicListManual(std::uintptr_t clumpClean, bool logKeRecon)
+{
+    AtomicWalkReport rep;
+    if (clumpClean <= 0x10000ULL) return rep;
+
+    rep.rootLinkAddr = clumpClean + 0x10;
+    std::uintptr_t headRaw[2] = {};
+    if (!bacaMemAman(rep.rootLinkAddr, headRaw, sizeof(headRaw)))
+    {
+        rep.badRead = true;
+        tulisLogRawLine("ATOMIC_WALK gagal baca clump+0x10", false, true);
+        return rep;
+    }
+
+    rep.headNext = stripTbiPtr(headRaw[0]);
+    rep.headPrev = stripTbiPtr(headRaw[1]);
+
+    if (logKeRecon)
+    {
+        char hdr[200];
+        StackBuf sb(hdr, sizeof(hdr));
+        sb.addStr("[ATOMIC_LIST_WALK] root=");
+        sb.addHex64(rep.rootLinkAddr);
+        sb.addStr(" headNext=");
+        sb.addHex64(rep.headNext);
+        sb.addStr(" headPrev=");
+        sb.addHex64(rep.headPrev);
+        tulisReconRawLine(sb.buf, false, true);
+    }
+
+    std::uintptr_t cur = rep.headNext;
+    std::uintptr_t expectedPrev = rep.rootLinkAddr;
+
+    while (cur != 0 && cur != rep.rootLinkAddr)
+    {
+        if (cur <= 0x10000ULL || (cur & 7u) != 0)
+        {
+            rep.badRead = true;
+            break;
+        }
+
+        // Deteksi siklus pointer
+        for (int i = 0; i < rep.count; ++i)
+        {
+            if (rep.linkAddrs[i] == cur)
+            {
+                rep.hasCycle = true;
+                break;
+            }
+        }
+        if (rep.hasCycle) break;
+
+        if (rep.count >= 512)
+        {
+            rep.truncated = true;
+            break;
+        }
+
+        std::uintptr_t nodeRaw[2] = {};
+        if (!bacaMemAman(cur, nodeRaw, sizeof(nodeRaw)))
+        {
+            rep.badRead = true;
+            break;
+        }
+
+        std::uintptr_t nNext = stripTbiPtr(nodeRaw[0]);
+        std::uintptr_t nPrev = stripTbiPtr(nodeRaw[1]);
+        bool prevOk = (nPrev == expectedPrev);
+        if (!prevOk) rep.badPrevLink = true;
+
+        unsigned char t58 = 0xFF, t60 = 0xFF;
+        if (cur > 0x58) (void)bacaMemAman(cur - 0x58, &t58, 1);
+        if (cur > 0x60) (void)bacaMemAman(cur - 0x60, &t60, 1);
+
+        if (rep.count == 0)
+        {
+            rep.firstLink = cur;
+            rep.firstCand58Type = t58;
+            rep.firstCand60Type = t60;
+        }
+
+        if (logKeRecon && rep.count < 16)
+        {
+            char line[240];
+            StackBuf sb(line, sizeof(line));
+            sb.addStr("  node[");
+            sb.addI64(rep.count);
+            sb.addStr("]=");
+            sb.addHex64(cur);
+            sb.addStr(" next=");
+            sb.addHex64(nNext);
+            sb.addStr(" prev=");
+            sb.addHex64(nPrev);
+            sb.addStr(prevOk ? " prevOK=1" : " prevOK=0");
+            sb.addStr(" t(-58)=");
+            sb.addHexByte(t58);
+            sb.addStr(" t(-60)=");
+            sb.addHexByte(t60);
+            tulisReconRawLine(sb.buf, false, false);
+        }
+
+        rep.linkAddrs[rep.count++] = cur;
+        expectedPrev = cur;
+        cur = nNext;
+    }
+
+    char sum[240];
+    StackBuf sb(sum, sizeof(sum));
+    sb.addStr("ATOMIC_WALK count=");
+    sb.addI64(rep.count);
+    sb.addStr(" cycle=");
+    sb.addI64(rep.hasCycle ? 1 : 0);
+    sb.addStr(" badRead=");
+    sb.addI64(rep.badRead ? 1 : 0);
+    sb.addStr(" badPrev=");
+    sb.addI64(rep.badPrevLink ? 1 : 0);
+    sb.addStr(" trunc=");
+    sb.addI64(rep.truncated ? 1 : 0);
+    sb.addStr(" t58=");
+    sb.addHexByte(rep.firstCand58Type);
+    sb.addStr(" t60=");
+    sb.addHexByte(rep.firstCand60Type);
+    tulisLogRawLine(sb.buf, false, true);
+    if (logKeRecon) tulisReconRawLine(sb.buf, false, true);
+    return rep;
+}
+
+struct AtomicCbState
+{
+    int count = 0;
+    int hitCycle = 0;
+    int hitLimit = 0;
+    void* visited[512] = {};
+};
+
+static AtomicCbState gAtomicCbState{};
+
 static void* cbHitungAtomic(void* atomic, void* data)
 {
-    int* count = static_cast<int*>(data);
-    if (count != nullptr && *count < 512)
-        ++(*count);
+    AtomicCbState* st = static_cast<AtomicCbState*>(data);
+    if (st == nullptr || atomic == nullptr) return nullptr;
+
+    for (int i = 0; i < st->count; ++i)
+    {
+        if (st->visited[i] == atomic)
+        {
+            st->hitCycle = 1;
+            return nullptr; // hentikan loop siklik
+        }
+    }
+    if (st->count >= 512)
+    {
+        st->hitLimit = 1;
+        return nullptr; // perbaikan v0.2: kembalikan nullptr saat mencapai batas!
+    }
+    st->visited[st->count++] = atomic;
     return atomic;
 }
 
@@ -1356,17 +2112,43 @@ static int hitungAtomicAman(std::uintptr_t clumpClean, bool* outFault)
 {
     if (outFault != nullptr) *outFault = false;
     if (gFnRpClumpForAllAtomics == nullptr || clumpClean == 0) return -1;
-    int count = 0;
-    pasangGuardSinyal();
+
+    gAtomicCbState.count = 0;
+    gAtomicCbState.hitCycle = 0;
+    gAtomicCbState.hitLimit = 0;
+
+    tulisLogRawLine("STEP BEFORE RpClumpForAllAtomics", false, true);
+    volatile bool faulted = false;
+    pasangGuardSinyal("RpClumpForAllAtomics");
     if (sigsetjmp(sGuardEnv, 1) == 0)
     {
-        gFnRpClumpForAllAtomics(reinterpret_cast<void*>(clumpClean), cbHitungAtomic, &count);
+        gFnRpClumpForAllAtomics(reinterpret_cast<void*>(clumpClean), cbHitungAtomic, &gAtomicCbState);
         lepasGuardSinyal();
-        return count;
     }
-    lepasGuardSinyal();
-    if (outFault != nullptr) *outFault = true;
-    return -1;
+    else
+    {
+        lepasGuardSinyal();
+        faulted = true;
+        logFaultZeroMalloc();
+    }
+
+    if (faulted)
+    {
+        if (outFault != nullptr) *outFault = true;
+        return -1;
+    }
+
+    char line[160];
+    StackBuf sb(line, sizeof(line));
+    sb.addStr("STEP AFTER RpClumpForAllAtomics count=");
+    sb.addI64(gAtomicCbState.count);
+    sb.addStr(" cycle=");
+    sb.addI64(gAtomicCbState.hitCycle);
+    sb.addStr(" limit=");
+    sb.addI64(gAtomicCbState.hitLimit);
+    tulisLogRawLine(sb.buf, false, true);
+
+    return gAtomicCbState.count;
 }
 
 // Kumpulkan nama RwFrame dalam urutan BFS (cocok dengan _rwFrameListInitialize RW 3.6)
@@ -1380,7 +2162,6 @@ static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
     if (rootFrameClean <= 0x10000ULL || (gFnGetFrameNodeName == nullptr && gFnRpAnimFrameGetName == nullptr))
         return false;
 
-    // Verifikasi struktur RwFrame 64-bit: +0x00 type==0, +0xB0 child, +0xB8 next, +0xC0 root
     unsigned char fbuf[0xC8] = {};
     if (!bacaMemAman(rootFrameClean, fbuf, sizeof(fbuf))) return false;
     if (fbuf[0] != 0) return false; // rwFRAME = 0
@@ -1414,7 +2195,6 @@ static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
             std::memcpy(&sNext, sb + 0xB8, 8);
             if (stripTbiPtr(sRoot) != rootFrameClean) return false;
 
-            // Cegah loop
             bool sudah = false;
             for (std::size_t q = 0; q < queue.size(); ++q)
                 if (queue[q] == child) { sudah = true; break; }
@@ -1430,7 +2210,7 @@ static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
     for (std::size_t i = 0; i < queue.size(); ++i)
     {
         const char* pName = nullptr;
-        pasangGuardSinyal();
+        pasangGuardSinyal("FrameNodeName");
         if (sigsetjmp(sGuardEnv, 1) == 0)
         {
             if (gFnGetFrameNodeName != nullptr)
@@ -1445,12 +2225,12 @@ static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
         else
         {
             lepasGuardSinyal();
+            logFaultZeroMalloc();
             pName = nullptr;
         }
         std::string s;
         if (pName != nullptr)
             bacaCStrAman(reinterpret_cast<std::uintptr_t>(pName), &s, 48);
-        // Bersihkan karakter non-printable
         std::string clean;
         for (std::size_t k = 0; k < s.size(); ++k)
         {
@@ -1463,75 +2243,257 @@ static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
 }
 
 static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
+                                         const std::string& rawFilePath,
                                          std::vector<std::uint8_t>* outRaw,
+                                         bool* outDryRunOk,
                                          std::string* outErr)
 {
+    if (outDryRunOk != nullptr) *outDryRunOk = false;
     if (outRaw == nullptr) return false;
     outRaw->clear();
 
-    if (gFnRpClumpStreamWrite == nullptr)
+    if (!gCfg.dryRunStream && gFnRpClumpStreamWrite == nullptr)
     {
         if (outErr != nullptr) *outErr = "RpClumpStreamWrite tidak ditemukan.";
         return false;
     }
-    if (gFnRwStreamOpen == nullptr && gFnRwStreamInit == nullptr)
+
+    int backend = gCfg.streamBackend;
+    if (backend == 1)
     {
-        if (outErr != nullptr) *outErr = "RwStreamOpen/_rwStreamInitialize tidak ditemukan.";
-        return false;
+        if (gFnRwStreamOpen == nullptr)
+        {
+            if (outErr != nullptr) *outErr = "StreamBackend=1 butuh RwStreamOpen.";
+            return false;
+        }
+    }
+    else if (backend == 2)
+    {
+        if (gFnRwStreamInit == nullptr)
+        {
+            if (outErr != nullptr) *outErr = "StreamBackend=2 butuh _rwStreamInitialize.";
+            return false;
+        }
+    }
+    else
+    {
+        if (gFnRwStreamOpen == nullptr && gFnRwStreamInit == nullptr)
+        {
+            if (outErr != nullptr) *outErr = "RwStreamOpen/_rwStreamInitialize tidak ditemukan.";
+            return false;
+        }
     }
 
     constexpr std::size_t kMaxRawBytes = 32u * 1024u * 1024u;
-    void* mapped = mmap(nullptr, kMaxRawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapped == MAP_FAILED)
+    void* mapped = nullptr;
+    if (backend != 1)
     {
-        if (outErr != nullptr) *outErr = "mmap buffer gagal.";
-        return false;
+        mapped = mmap(nullptr, kMaxRawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED)
+        {
+            tulisLogRawLine("STREAM mmap GAGAL", false, true);
+            if (outErr != nullptr) *outErr = "mmap buffer gagal.";
+            return false;
+        }
+        resetMemStreamState(static_cast<unsigned char*>(mapped), kMaxRawBytes);
     }
-
-    MemStreamState st{};
-    st.data = static_cast<unsigned char*>(mapped);
-    st.cap = kMaxRawBytes;
-    st.pos = 0;
-    st.overflow = false;
+    else
+    {
+        resetMemStreamState(nullptr, 0);
+    }
 
     RwStreamCustom custom{};
     custom.sfnclose = memStreamClose;
     custom.sfnread = memStreamRead;
     custom.sfnwrite = memStreamWrite;
     custom.sfnskip = memStreamSkip;
-    custom.data = &st;
+    custom.data = &gMemSt;
 
-    unsigned char localStreamBuf[192] = {};
-    void* stream = nullptr;
-    bool ownedByRw = false;
+    alignas(16) unsigned char localStreamBuf[512] = {};
+    char rawPathCStr[512] = {};
+    salinCStrAman(rawPathCStr, sizeof(rawPathCStr), rawFilePath.c_str());
 
-    if (gFnRwStreamOpen != nullptr && gFnRwStreamClose != nullptr)
+    void* volatile stream = nullptr;
+    volatile bool ownedByRw = false;
+    volatile bool openFaulted = false;
+    const char* openModeStr = "none";
+
     {
-        stream = gFnRwStreamOpen(rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
-        ownedByRw = (stream != nullptr);
-    }
-    else if (gFnRwStreamInit != nullptr)
-    {
-        // rwOwned=0 -> tidak membocorkan slot freelist jika RwStreamClose tidak ter-export
-        stream = gFnRwStreamInit(localStreamBuf, 0, rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
-        ownedByRw = false;
-    }
-    else if (gFnRwStreamOpen != nullptr)
-    {
-        stream = gFnRwStreamOpen(rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
-        ownedByRw = false;
+        char openMsg[220];
+        StackBuf sb(openMsg, sizeof(openMsg));
+        sb.addStr("STEP BEFORE STREAM_OPEN backend=");
+        sb.addI64(backend);
+        sb.addStr(" dryRun=");
+        sb.addI64(gCfg.dryRunStream ? 1 : 0);
+        if (backend == 1)
+        {
+            sb.addStr(" file=");
+            sb.addStr(rawPathCStr);
+        }
+        tulisLogRawLine(sb.buf, false, true);
     }
 
-    if (stream == nullptr)
+    pasangGuardSinyal("STREAM_OPEN");
+    if (sigsetjmp(sGuardEnv, 1) == 0)
     {
-        munmap(mapped, kMaxRawBytes);
-        if (outErr != nullptr) *outErr = "Gagal membuka rwSTREAMCUSTOM.";
+        if (backend == 1)
+        {
+            openModeStr = "RwStreamOpen(rwSTREAMFILENAME)";
+            stream = gFnRwStreamOpen(rwSTREAMFILENAME, rwSTREAMWRITE, rawPathCStr);
+            ownedByRw = (stream != nullptr);
+        }
+        else if (backend == 2)
+        {
+            openModeStr = "_rwStreamInitialize(stack512)";
+            stream = gFnRwStreamInit(localStreamBuf, 0, rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
+            ownedByRw = false;
+        }
+        else
+        {
+            if (gFnRwStreamOpen != nullptr && gFnRwStreamClose != nullptr)
+            {
+                openModeStr = "RwStreamOpen(rwSTREAMCUSTOM)";
+                stream = gFnRwStreamOpen(rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
+                ownedByRw = (stream != nullptr);
+            }
+            else if (gFnRwStreamInit != nullptr)
+            {
+                openModeStr = "_rwStreamInitialize(fallback512)";
+                stream = gFnRwStreamInit(localStreamBuf, 0, rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
+                ownedByRw = false;
+            }
+            else
+            {
+                openModeStr = "RwStreamOpen(custom_no_close)";
+                stream = gFnRwStreamOpen(rwSTREAMCUSTOM, rwSTREAMWRITE, &custom);
+                ownedByRw = false;
+            }
+        }
+        lepasGuardSinyal();
+    }
+    else
+    {
+        lepasGuardSinyal();
+        openFaulted = true;
+        logFaultZeroMalloc();
+    }
+
+    {
+        char afterOpen[240];
+        StackBuf sb(afterOpen, sizeof(afterOpen));
+        sb.addStr("STEP AFTER STREAM_OPEN via=");
+        sb.addStr(openModeStr);
+        sb.addStr(" stream=");
+        sb.addHex64(stripTbiPtr(reinterpret_cast<std::uintptr_t>(stream)));
+        sb.addStr(" ownedByRw=");
+        sb.addI64(ownedByRw ? 1 : 0);
+        sb.addStr(" fault=");
+        sb.addI64(openFaulted ? 1 : 0);
+        tulisLogRawLine(sb.buf, false, true);
+    }
+
+    if (openFaulted || stream == nullptr)
+    {
+        if (mapped != nullptr) munmap(mapped, kMaxRawBytes);
+        if (outErr != nullptr)
+            *outErr = openFaulted ? "SIGSEGV/SIGBUS saat STREAM_OPEN." : "STREAM_OPEN mengembalikan NULL.";
         return false;
     }
 
-    void* writeRet = nullptr;
-    bool faulted = false;
-    pasangGuardSinyal();
+    // Mode DryRunStream=1: uji buka -> tulis 4 byte dummy -> tutup tanpa RpClumpStreamWrite
+    if (gCfg.dryRunStream)
+    {
+        static const unsigned char kDummy4[4] = { 'D', 'F', 'F', 'T' };
+        void* volatile dryRet = nullptr;
+        volatile bool dryFault = false;
+        volatile bool dipakaiRwWrite = false;
+
+        tulisLogRawLine("STEP BEFORE DRYRUN_WRITE", false, true);
+        pasangGuardSinyal("DRYRUN_WRITE");
+        if (sigsetjmp(sGuardEnv, 1) == 0)
+        {
+            if (gFnRwStreamWrite != nullptr)
+            {
+                dipakaiRwWrite = true;
+                dryRet = gFnRwStreamWrite(stream, kDummy4, 4);
+            }
+            else if (backend != 1)
+            {
+                dryRet = (memStreamWrite(&gMemSt, kDummy4, 4) != 0) ? stream : nullptr;
+            }
+            lepasGuardSinyal();
+        }
+        else
+        {
+            lepasGuardSinyal();
+            dryFault = true;
+            logFaultZeroMalloc();
+        }
+
+        {
+            char dmsg[220];
+            StackBuf sb(dmsg, sizeof(dmsg));
+            sb.addStr("STEP AFTER DRYRUN_WRITE rwWrite=");
+            sb.addI64(dipakaiRwWrite ? 1 : 0);
+            sb.addStr(" ret=");
+            sb.addHex64(stripTbiPtr(reinterpret_cast<std::uintptr_t>(dryRet)));
+            sb.addStr(" fault=");
+            sb.addI64(dryFault ? 1 : 0);
+            sb.addStr(" memPos=");
+            sb.addU64(gMemSt.pos);
+            tulisLogRawLine(sb.buf, false, true);
+        }
+
+        if (ownedByRw && gFnRwStreamClose != nullptr)
+        {
+            tulisLogRawLine("STEP BEFORE RwStreamClose (DRYRUN)", false, true);
+            volatile std::int32_t closeRet = -1;
+            volatile bool closeFault = false;
+            pasangGuardSinyal("DRYRUN_CLOSE");
+            if (sigsetjmp(sGuardEnv, 1) == 0)
+            {
+                closeRet = gFnRwStreamClose(stream, nullptr);
+                lepasGuardSinyal();
+            }
+            else
+            {
+                lepasGuardSinyal();
+                closeFault = true;
+                logFaultZeroMalloc();
+            }
+            char cmsg[128];
+            StackBuf sb(cmsg, sizeof(cmsg));
+            sb.addStr("STEP AFTER RwStreamClose (DRYRUN) ret=");
+            sb.addI64(closeRet);
+            sb.addStr(" fault=");
+            sb.addI64(closeFault ? 1 : 0);
+            tulisLogRawLine(sb.buf, false, true);
+        }
+
+        if (mapped != nullptr) munmap(mapped, kMaxRawBytes);
+        if (dryFault)
+        {
+            if (outErr != nullptr) *outErr = "SIGSEGV/SIGBUS saat DRYRUN_WRITE.";
+            return false;
+        }
+        if (outDryRunOk != nullptr) *outDryRunOk = true;
+        return true;
+    }
+
+    // Pemanggilan sebenarnya: RpClumpStreamWrite
+    {
+        char bmsg[180];
+        StackBuf sb(bmsg, sizeof(bmsg));
+        sb.addStr("STEP BEFORE RpClumpStreamWrite clump=");
+        sb.addHex64(clumpClean);
+        sb.addStr(" stream=");
+        sb.addHex64(stripTbiPtr(reinterpret_cast<std::uintptr_t>(stream)));
+        tulisLogRawLine(sb.buf, false, true);
+    }
+
+    void* volatile writeRet = nullptr;
+    volatile bool writeFaulted = false;
+    pasangGuardSinyal("RpClumpStreamWrite");
     if (sigsetjmp(sGuardEnv, 1) == 0)
     {
         writeRet = gFnRpClumpStreamWrite(reinterpret_cast<void*>(clumpClean), stream);
@@ -1540,51 +2502,114 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
     else
     {
         lepasGuardSinyal();
-        faulted = true;
+        writeFaulted = true;
+        logFaultZeroMalloc();
+    }
+
+    {
+        char amsg[200];
+        StackBuf sb(amsg, sizeof(amsg));
+        sb.addStr("STEP AFTER RpClumpStreamWrite ret=");
+        sb.addHex64(stripTbiPtr(reinterpret_cast<std::uintptr_t>(writeRet)));
+        sb.addStr(" fault=");
+        sb.addI64(writeFaulted ? 1 : 0);
+        tulisLogRawLine(sb.buf, false, true);
+        if (backend != 1) logSnapshotMemStream("STREAM_AFTER_CLUMP_WRITE");
     }
 
     if (ownedByRw && gFnRwStreamClose != nullptr)
     {
-        pasangGuardSinyal();
+        tulisLogRawLine("STEP BEFORE RwStreamClose", false, true);
+        volatile std::int32_t closeRet = -1;
+        volatile bool closeFaulted = false;
+        pasangGuardSinyal("RwStreamClose");
         if (sigsetjmp(sGuardEnv, 1) == 0)
         {
-            gFnRwStreamClose(stream, nullptr);
+            closeRet = gFnRwStreamClose(stream, nullptr);
             lepasGuardSinyal();
         }
         else
         {
             lepasGuardSinyal();
+            closeFaulted = true;
+            logFaultZeroMalloc();
         }
+        char cmsg[140];
+        StackBuf sb(cmsg, sizeof(cmsg));
+        sb.addStr("STEP AFTER RwStreamClose ret=");
+        sb.addI64(closeRet);
+        sb.addStr(" fault=");
+        sb.addI64(closeFaulted ? 1 : 0);
+        tulisLogRawLine(sb.buf, false, true);
     }
 
-    if (faulted)
+    if (writeFaulted)
     {
-        char tmp[128];
-        std::snprintf(tmp, sizeof(tmp), "SIG=%d saat RpClumpStreamWrite (fault=0x%llX, tertulis=%zuB)",
+        char tmp[160];
+        std::snprintf(tmp, sizeof(tmp), "SIG=%d saat RpClumpStreamWrite (fault=0x%llX, tertulis=%zuB, wCalls=%llu)",
                       static_cast<int>(sGuardSigNum),
-                      static_cast<unsigned long long>(sGuardFaultAddr), st.pos);
+                      static_cast<unsigned long long>(stripTbiPtr(sGuardFaultAddr)),
+                      gMemSt.pos,
+                      static_cast<unsigned long long>(gMemSt.writeCalls));
+        if (outErr != nullptr) *outErr = tmp;
+        if (mapped != nullptr) munmap(mapped, kMaxRawBytes);
+        return false;
+    }
+
+    if (backend == 1)
+    {
+        if (writeRet == nullptr)
+        {
+            if (outErr != nullptr) *outErr = "RpClumpStreamWrite (rwSTREAMFILENAME) gagal (ret=NULL).";
+            return false;
+        }
+        std::string readErr;
+        if (!bacaFileBiner(rawPathCStr, kMaxRawBytes, outRaw, &readErr) || outRaw->size() < 12)
+        {
+            char tmp[160];
+            std::snprintf(tmp, sizeof(tmp), "Baca balik raw file gagal (sz=%zuB, err=%s).",
+                          outRaw->size(), readErr.c_str());
+            if (outErr != nullptr) *outErr = tmp;
+            return false;
+        }
+        if (!gCfg.simpanRaw)
+            unlink(rawPathCStr);
+        return true;
+    }
+
+    if (gMemSt.hitWriteLimit || gMemSt.hitSkipLimit || gMemSt.hitZeroWriteLimit || gMemSt.hitZeroSkipLimit)
+    {
+        char tmp[180];
+        std::snprintf(tmp, sizeof(tmp), "Loop stream diputus (w=%llu s=%llu zW=%llu zS=%llu pos=%zuB).",
+                      static_cast<unsigned long long>(gMemSt.writeCalls),
+                      static_cast<unsigned long long>(gMemSt.skipCalls),
+                      static_cast<unsigned long long>(gMemSt.zeroWriteCalls),
+                      static_cast<unsigned long long>(gMemSt.zeroSkipCalls),
+                      gMemSt.pos);
         if (outErr != nullptr) *outErr = tmp;
         munmap(mapped, kMaxRawBytes);
         return false;
     }
 
-    if (st.overflow)
+    if (gMemSt.overflow)
     {
         if (outErr != nullptr) *outErr = "Ukuran DFF melebihi batas buffer 32 MB.";
         munmap(mapped, kMaxRawBytes);
         return false;
     }
 
-    if (writeRet == nullptr || st.pos < 12)
+    if (writeRet == nullptr || gMemSt.pos < 12)
     {
-        char tmp[128];
-        std::snprintf(tmp, sizeof(tmp), "RpClumpStreamWrite gagal (ret=%p, tertulis=%zuB).", writeRet, st.pos);
+        char tmp[160];
+        std::snprintf(tmp, sizeof(tmp), "RpClumpStreamWrite gagal (ret=%p, tertulis=%zuB, wCalls=%llu).",
+                      static_cast<void*>(writeRet), gMemSt.pos,
+                      static_cast<unsigned long long>(gMemSt.writeCalls));
         if (outErr != nullptr) *outErr = tmp;
         munmap(mapped, kMaxRawBytes);
         return false;
     }
 
-    outRaw->assign(st.data, st.data + st.pos);
+    outRaw->assign(gMemSt.data, gMemSt.data + gMemSt.pos);
     munmap(mapped, kMaxRawBytes);
     return true;
 }
@@ -1592,39 +2617,39 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
 // =======================================================
 // 10. RENDERWARE DFF SANITIZER & UNLOCKER (RW 3.6 / 0x1803FFFF)
 // =======================================================
-static constexpr std::uint32_t kRwVerGtasaPc   = 0x1803FFFFu;
-static constexpr std::uint32_t RWID_STRUCT     = 0x0001u;
-static constexpr std::uint32_t RWID_STRING     = 0x0002u;
-static constexpr std::uint32_t RWID_EXTENSION  = 0x0003u;
-static constexpr std::uint32_t RWID_CAMERA     = 0x0005u;
-static constexpr std::uint32_t RWID_TEXTURE    = 0x0006u;
-static constexpr std::uint32_t RWID_MATERIAL   = 0x0007u;
-static constexpr std::uint32_t RWID_MATLIST    = 0x0008u;
-static constexpr std::uint32_t RWID_FRAMELIST  = 0x000Eu;
-static constexpr std::uint32_t RWID_GEOMETRY   = 0x000Fu;
-static constexpr std::uint32_t RWID_CLUMP      = 0x0010u;
-static constexpr std::uint32_t RWID_LIGHT      = 0x0012u;
-static constexpr std::uint32_t RWID_ATOMIC     = 0x0014u;
-static constexpr std::uint32_t RWID_GEOMLIST   = 0x001Au;
+static constexpr std::uint32_t kRwVerGtasaPc     = 0x1803FFFFu;
+static constexpr std::uint32_t RWID_STRUCT       = 0x0001u;
+static constexpr std::uint32_t RWID_STRING       = 0x0002u;
+static constexpr std::uint32_t RWID_EXTENSION    = 0x0003u;
+static constexpr std::uint32_t RWID_CAMERA       = 0x0005u;
+static constexpr std::uint32_t RWID_TEXTURE      = 0x0006u;
+static constexpr std::uint32_t RWID_MATERIAL     = 0x0007u;
+static constexpr std::uint32_t RWID_MATLIST      = 0x0008u;
+static constexpr std::uint32_t RWID_FRAMELIST    = 0x000Eu;
+static constexpr std::uint32_t RWID_GEOMETRY     = 0x000Fu;
+static constexpr std::uint32_t RWID_CLUMP        = 0x0010u;
+static constexpr std::uint32_t RWID_LIGHT        = 0x0012u;
+static constexpr std::uint32_t RWID_ATOMIC       = 0x0014u;
+static constexpr std::uint32_t RWID_GEOMLIST     = 0x001Au;
 static constexpr std::uint32_t RWID_RIGHTTORENDER = 0x001Fu;
-static constexpr std::uint32_t RWID_SKIN       = 0x0116u;
-static constexpr std::uint32_t RWID_HANIM      = 0x011Eu;
-static constexpr std::uint32_t RWID_USERDATA   = 0x011Fu;
-static constexpr std::uint32_t RWID_MATFX      = 0x0120u;
-static constexpr std::uint32_t RWID_ANISOT     = 0x0127u;
-static constexpr std::uint32_t RWID_NORMALMAP  = 0x0134u;
-static constexpr std::uint32_t RWID_UVANIM     = 0x0135u;
-static constexpr std::uint32_t RWID_BINMESH    = 0x050Eu;
-static constexpr std::uint32_t RWID_NATIVEDATA = 0x0510u;
-static constexpr std::uint32_t RWID_RS_PIPE    = 0x0253F2F3u;
-static constexpr std::uint32_t RWID_RS_BREAK   = 0x0253F2F5u;
-static constexpr std::uint32_t RWID_RS_SPEC    = 0x0253F2F6u;
-static constexpr std::uint32_t RWID_RS_2DFX    = 0x0253F2F8u;
-static constexpr std::uint32_t RWID_RS_EXTRAVC = 0x0253F2F9u;
-static constexpr std::uint32_t RWID_RS_COL     = 0x0253F2FAu;
-static constexpr std::uint32_t RWID_RS_REFL    = 0x0253F2FCu;
-static constexpr std::uint32_t RWID_RS_MESHEXT = 0x0253F2FDu;
-static constexpr std::uint32_t RWID_RS_NODENAME = 0x0253F2FEu;
+static constexpr std::uint32_t RWID_SKIN         = 0x0116u;
+static constexpr std::uint32_t RWID_HANIM        = 0x011Eu;
+static constexpr std::uint32_t RWID_USERDATA     = 0x011Fu;
+static constexpr std::uint32_t RWID_MATFX        = 0x0120u;
+static constexpr std::uint32_t RWID_ANISOT       = 0x0127u;
+static constexpr std::uint32_t RWID_NORMALMAP    = 0x0134u;
+static constexpr std::uint32_t RWID_UVANIM       = 0x0135u;
+static constexpr std::uint32_t RWID_BINMESH      = 0x050Eu;
+static constexpr std::uint32_t RWID_NATIVEDATA   = 0x0510u;
+static constexpr std::uint32_t RWID_RS_PIPE      = 0x0253F2F3u;
+static constexpr std::uint32_t RWID_RS_BREAK     = 0x0253F2F5u;
+static constexpr std::uint32_t RWID_RS_SPEC      = 0x0253F2F6u;
+static constexpr std::uint32_t RWID_RS_2DFX      = 0x0253F2F8u;
+static constexpr std::uint32_t RWID_RS_EXTRAVC   = 0x0253F2F9u;
+static constexpr std::uint32_t RWID_RS_COL       = 0x0253F2FAu;
+static constexpr std::uint32_t RWID_RS_REFL      = 0x0253F2FCu;
+static constexpr std::uint32_t RWID_RS_MESHEXT   = 0x0253F2FDu;
+static constexpr std::uint32_t RWID_RS_NODENAME  = 0x0253F2FEu;
 
 enum ExtCtx { EXT_CLUMP, EXT_FRAME, EXT_GEOM, EXT_MAT, EXT_TEX, EXT_ATOMIC, EXT_OTHER };
 
@@ -1664,54 +2689,19 @@ struct SanitizeStats
     std::vector<std::string> warnings;
 };
 
-static inline std::uint32_t rdU32(const std::uint8_t* p)
-{
-    std::uint32_t v = 0;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-
-static inline std::int32_t rdI32(const std::uint8_t* p)
-{
-    std::int32_t v = 0;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-
-static inline std::uint16_t rdU16(const std::uint8_t* p)
-{
-    std::uint16_t v = 0;
-    std::memcpy(&v, p, 2);
-    return v;
-}
-
-static inline float rdF32(const std::uint8_t* p)
-{
-    float v = 0.0f;
-    std::memcpy(&v, p, 4);
-    return v;
-}
+static inline std::uint32_t rdU32(const std::uint8_t* p) { std::uint32_t v = 0; std::memcpy(&v, p, 4); return v; }
+static inline std::int32_t  rdI32(const std::uint8_t* p) { std::int32_t  v = 0; std::memcpy(&v, p, 4); return v; }
+static inline std::uint16_t rdU16(const std::uint8_t* p) { std::uint16_t v = 0; std::memcpy(&v, p, 2); return v; }
+static inline float         rdF32(const std::uint8_t* p) { float         v = 0; std::memcpy(&v, p, 4); return v; }
 
 static inline void wrU32(std::vector<std::uint8_t>& out, std::uint32_t v)
 {
     const std::uint8_t* p = reinterpret_cast<const std::uint8_t*>(&v);
     out.insert(out.end(), p, p + 4);
 }
-
-static inline void putU32(std::uint8_t* p, std::uint32_t v)
-{
-    std::memcpy(p, &v, 4);
-}
-
-static inline void putU16(std::uint8_t* p, std::uint16_t v)
-{
-    std::memcpy(p, &v, 2);
-}
-
-static inline void putF32(std::uint8_t* p, float v)
-{
-    std::memcpy(p, &v, 4);
-}
+static inline void putU32(std::uint8_t* p, std::uint32_t v) { std::memcpy(p, &v, 4); }
+static inline void putU16(std::uint8_t* p, std::uint16_t v) { std::memcpy(p, &v, 2); }
+static inline void putF32(std::uint8_t* p, float v)         { std::memcpy(p, &v, 4); }
 
 static inline void emitChunk(std::vector<std::uint8_t>& out, std::uint32_t type,
                              std::uint32_t origVer, const std::uint8_t* payload,
@@ -1754,26 +2744,26 @@ static bool apakahExtDiizinkan(ExtCtx ctx, std::uint32_t type, std::size_t len, 
 {
     switch (type)
     {
-        case RWID_RS_NODENAME: return (ctx == EXT_FRAME && len <= 256);
-        case RWID_HANIM:       return (ctx == EXT_FRAME || ctx == EXT_ATOMIC);
-        case RWID_RS_COL:      return (ctx == EXT_CLUMP || ctx == EXT_FRAME);
-        case RWID_BINMESH:     return (ctx == EXT_GEOM && len >= 12);
-        case RWID_NATIVEDATA:  return (ctx == EXT_GEOM && geomIsNative);
-        case RWID_SKIN:        return (ctx == EXT_GEOM);
-        case RWID_RS_EXTRAVC:  return (ctx == EXT_GEOM && len >= 4);
-        case RWID_RS_MESHEXT:  return (ctx == EXT_GEOM);
-        case RWID_RS_BREAK:    return (ctx == EXT_GEOM);
-        case RWID_RS_2DFX:     return (ctx == EXT_GEOM || ctx == EXT_CLUMP);
-        case RWID_MATFX:       return (ctx == EXT_MAT || ctx == EXT_ATOMIC);
-        case RWID_UVANIM:      return (ctx == EXT_MAT);
-        case RWID_RS_SPEC:     return (ctx == EXT_MAT && len == 28);
-        case RWID_RS_REFL:     return (ctx == EXT_MAT && len == 24);
-        case RWID_ANISOT:      return (ctx == EXT_TEX && len == 4);
-        case RWID_NORMALMAP:   return (ctx == EXT_MAT);
-        case RWID_USERDATA:    return (ctx == EXT_GEOM || ctx == EXT_FRAME || ctx == EXT_MAT);
+        case RWID_RS_NODENAME:   return (ctx == EXT_FRAME && len <= 256);
+        case RWID_HANIM:         return (ctx == EXT_FRAME || ctx == EXT_ATOMIC);
+        case RWID_RS_COL:        return (ctx == EXT_CLUMP || ctx == EXT_FRAME);
+        case RWID_BINMESH:       return (ctx == EXT_GEOM && len >= 12);
+        case RWID_NATIVEDATA:    return (ctx == EXT_GEOM && geomIsNative);
+        case RWID_SKIN:          return (ctx == EXT_GEOM);
+        case RWID_RS_EXTRAVC:    return (ctx == EXT_GEOM && len >= 4);
+        case RWID_RS_MESHEXT:    return (ctx == EXT_GEOM);
+        case RWID_RS_BREAK:      return (ctx == EXT_GEOM);
+        case RWID_RS_2DFX:       return (ctx == EXT_GEOM || ctx == EXT_CLUMP);
+        case RWID_MATFX:         return (ctx == EXT_MAT || ctx == EXT_ATOMIC);
+        case RWID_UVANIM:        return (ctx == EXT_MAT);
+        case RWID_RS_SPEC:       return (ctx == EXT_MAT && len == 28);
+        case RWID_RS_REFL:       return (ctx == EXT_MAT && len == 24);
+        case RWID_ANISOT:        return (ctx == EXT_TEX && len == 4);
+        case RWID_NORMALMAP:     return (ctx == EXT_MAT);
+        case RWID_USERDATA:      return (ctx == EXT_GEOM || ctx == EXT_FRAME || ctx == EXT_MAT);
         case RWID_RIGHTTORENDER: return (ctx == EXT_ATOMIC && len == 8);
-        case RWID_RS_PIPE:     return (ctx == EXT_ATOMIC && len == 4);
-        default:               return false;
+        case RWID_RS_PIPE:       return (ctx == EXT_ATOMIC && len == 4);
+        default:                 return false;
     }
 }
 
@@ -1834,14 +2824,8 @@ static bool konversiBinMesh(const std::uint8_t* data, std::size_t len,
                         if (gs != nullptr) ++gs->degenRemoved;
                         continue;
                     }
-                    if ((k & 1u) == 0u)
-                    {
-                        mo.idx.push_back(a); mo.idx.push_back(b); mo.idx.push_back(c);
-                    }
-                    else
-                    {
-                        mo.idx.push_back(a); mo.idx.push_back(c); mo.idx.push_back(b);
-                    }
+                    if ((k & 1u) == 0u) { mo.idx.push_back(a); mo.idx.push_back(b); mo.idx.push_back(c); }
+                    else                { mo.idx.push_back(a); mo.idx.push_back(c); mo.idx.push_back(b); }
                 }
             }
         }
@@ -2186,7 +3170,7 @@ static std::vector<std::uint8_t> sanitizeGeometry(const std::uint8_t* data, std:
                     }
                 }
                 if (ok && pos == sb.size() && gCfg.binMeshTriList && (fmt & 0x01u) != 0)
-                    putU32(sb.data() + 0, fmt & ~0x01u); // samakan dengan BinMesh TriList
+                    putU32(sb.data() + 0, fmt & ~0x01u);
             }
             emitChunkVec(out, cType, cVer, sb, st);
         }
@@ -2218,7 +3202,6 @@ static std::vector<std::uint8_t> sanitizeFrameList(const std::uint8_t* data, std
     std::vector<std::uint8_t> out;
     std::vector<std::int32_t> fileParents;
     std::uint32_t numFrames = 0;
-    std::uint32_t frameIdx = 0;
 
     std::vector<std::vector<std::uint8_t>> extList;
     std::vector<std::uint32_t> extVerList;
@@ -2269,7 +3252,6 @@ static std::vector<std::uint8_t> sanitizeFrameList(const std::uint8_t* data, std
             st.frameNames.push_back(nm);
             extList.push_back(ext);
             extVerList.push_back(cVer);
-            ++frameIdx;
         }
         else
         {
@@ -2277,7 +3259,6 @@ static std::vector<std::uint8_t> sanitizeFrameList(const std::uint8_t* data, std
         }
     }
 
-    // Injeksi NodeName hanya jika RpClumpStreamWrite benar-benar tidak menulis 0x0253F2FE
     bool bisaInjek = gCfg.injectNodeName && !anyNodeName && numFrames > 0 &&
                      extList.size() == numFrames &&
                      fallbackNames.size() == numFrames &&
@@ -2414,7 +3395,6 @@ static bool sanitizeDffBuffer(const std::vector<std::uint8_t>& raw,
         }
         else
         {
-            // Light / Camera / Struct tetap diteruskan utuh
             emitChunk(clumpBody, cType, cVer, sub, cLen, *outStats);
         }
     }
@@ -2424,104 +3404,249 @@ static bool sanitizeDffBuffer(const std::vector<std::uint8_t>& raw,
 }
 
 // =======================================================
-// 11. PROSES UNLOCK, LAPORAN & DIAGNOSTIK FALLBACK
+// 11. PROSES UNLOCK, PRE-FLIGHT DUMP ZERO-MALLOC & LAPORAN
 // =======================================================
-static void tulisDiagnostikGagalKeRecon(const InfoTargetVeh& info, std::uintptr_t clumpClean,
-                                        const char* label, const std::string& alasan)
+static void tulisDumpStrukturZeroMalloc(const InfoTargetVeh& info, std::uintptr_t clumpClean,
+                                        std::uintptr_t rootFrame, std::uintptr_t firstAtomLink,
+                                        const char* tag, const char* label, const char* alasan)
 {
-    char head[260];
-    tulisRecon("");
-    std::snprintf(head, sizeof(head), "--- [DIAG %s] id=%u name=%s alasan=%s ---",
-                  label, static_cast<unsigned>(info.modelId), info.modelName.c_str(), alasan.c_str());
-    tulisRecon(head);
-    hexDumpAman(gPathRecon, "CEntity", info.entAddr, 0x80);
+    char head[320];
+    StackBuf sb(head, sizeof(head));
+    sb.addStr("\n--- [");
+    sb.addStr(tag);
+    sb.addStr(" ");
+    sb.addStr(label);
+    sb.addStr("] id=");
+    sb.addU64(info.modelId);
+    sb.addStr(" name=");
+    sb.addStr(info.modelName.empty() ? "?" : info.modelName.c_str());
+    sb.addStr(" alasan=");
+    sb.addStr(alasan);
+    sb.addStr(" ---");
+    tulisReconRawLine(sb.buf, false, true);
+
+    hexDumpZeroMalloc(gPathReconCStr, "CEntity", info.entAddr, 0x80);
     if (info.modelInfoAddr != 0)
-        hexDumpAman(gPathRecon, "CVehicleModelInfo", info.modelInfoAddr, 0x80);
-    if (clumpClean != 0)
+        hexDumpZeroMalloc(gPathReconCStr, "CVehicleModelInfo", info.modelInfoAddr, 0x80);
+    if (info.templateClump != 0)
+        hexDumpZeroMalloc(gPathReconCStr, "RpClump(TEMPLATE)", info.templateClump, 0x80);
+    if (info.instanceClump != 0)
+        hexDumpZeroMalloc(gPathReconCStr, "RpClump(INSTANCE)", info.instanceClump, 0x80);
+    if (rootFrame != 0)
+        hexDumpZeroMalloc(gPathReconCStr, "RwFrame(rootFrame)", rootFrame, 0xD0);
+
+    std::uintptr_t link = stripTbiPtr(firstAtomLink);
+    if (link == 0 && clumpClean != 0)
     {
-        hexDumpAman(gPathRecon, "RpClump", clumpClean, 0x60);
-        std::uintptr_t atomNext = 0;
-        if (bacaMemAman(clumpClean + 0x10, &atomNext, 8))
+        std::uintptr_t rawNext = 0;
+        if (bacaMemAman(clumpClean + 0x10, &rawNext, 8))
         {
-            std::uintptr_t cleanNext = stripTbiPtr(atomNext);
-            if (cleanNext > 0x10000ULL && cleanNext != clumpClean + 0x10 && cleanNext > 0x58)
-            {
-                std::uintptr_t candAtomic = cleanNext - 0x58;
-                hexDumpAman(gPathRecon, "RpAtomic(cand next-0x58)", candAtomic, 0x80);
-                std::uintptr_t candGeom = 0;
-                if (bacaMemAman(candAtomic + 0x28, &candGeom, 8))
-                    hexDumpAman(gPathRecon, "RpGeometry(cand atomic+0x28)", stripTbiPtr(candGeom), 0xA0);
-            }
+            std::uintptr_t cn = stripTbiPtr(rawNext);
+            if (cn > 0x10000ULL && cn != clumpClean + 0x10)
+                link = cn;
+        }
+    }
+
+    if (link > 0x60)
+    {
+        // Dump area yang mencakup kandidat offset ARM64 (-0x60 maupun -0x58)
+        std::uintptr_t cand60 = link - 0x60;
+        std::uintptr_t cand58 = link - 0x58;
+        hexDumpZeroMalloc(gPathReconCStr, "RpAtomic(cand next-0x60)", cand60, 0x80);
+        hexDumpZeroMalloc(gPathReconCStr, "RpAtomic(cand next-0x58)", cand58, 0x80);
+
+        std::uintptr_t gPtr28 = 0, gPtr30 = 0;
+        if (bacaMemAman(cand58 + 0x28, &gPtr28, 8))
+        {
+            std::uintptr_t cg = stripTbiPtr(gPtr28);
+            if (cg > 0x10000ULL && (cg & 7u) == 0)
+                hexDumpZeroMalloc(gPathReconCStr, "RpGeometry(cand58+0x28)", cg, 0xA0);
+        }
+        if (bacaMemAman(cand60 + 0x30, &gPtr30, 8))
+        {
+            std::uintptr_t cg = stripTbiPtr(gPtr30);
+            if (cg > 0x10000ULL && (cg & 7u) == 0 && cg != stripTbiPtr(gPtr28))
+                hexDumpZeroMalloc(gPathReconCStr, "RpGeometry(cand60+0x30)", cg, 0xA0);
         }
     }
 }
 
 static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
                             const std::string& tagSuf, const std::string& labelSuf,
-                            std::string* outSavedDff)
+                            bool* outDryRunOk, std::string* outSavedDff)
 {
-    std::uintptr_t clumpClean = 0, rootFrame = 0;
+    if (outDryRunOk != nullptr) *outDryRunOk = false;
+
+    {
+        char enter[200];
+        StackBuf sb(enter, sizeof(enter));
+        sb.addStr("STEP ENTER eksporSatuClump label=");
+        sb.addStr(labelSuf.c_str());
+        sb.addStr(" clumpRaw=");
+        sb.addHex64(stripTbiPtr(clumpRaw));
+        tulisLogRawLine(sb.buf, false, true);
+    }
+
+    tulisLogRawLine("STEP BEFORE cekClumpValid", false, true);
+    std::uintptr_t clumpClean = 0, rootFrame = 0, atomNext = 0, atomPrev = 0;
     bool hasAtomics = false;
-    if (!cekClumpValid(clumpRaw, &clumpClean, &rootFrame, &hasAtomics) || !hasAtomics)
+    unsigned char hdr32[0x20] = {};
+    bool valid = cekClumpValid(clumpRaw, &clumpClean, &rootFrame, &hasAtomics, hdr32, &atomNext, &atomPrev);
     {
-        tulisLog("EXPORT DILEWATI: RpClump NULL / tidak valid / atomicList kosong.");
+        char after[320];
+        StackBuf sb(after, sizeof(after));
+        sb.addStr("STEP AFTER cekClumpValid ok=");
+        sb.addI64(valid ? 1 : 0);
+        sb.addStr(" hasAtom=");
+        sb.addI64(hasAtomics ? 1 : 0);
+        sb.addStr(" root=");
+        sb.addHex64(rootFrame);
+        sb.addStr(" atomNext=");
+        sb.addHex64(atomNext);
+        sb.addStr(" atomPrev=");
+        sb.addHex64(atomPrev);
+        sb.addStr(" hdr=");
+        sb.addBytesHex(hdr32, 0x20, false);
+        tulisLogRawLine(sb.buf, false, true);
+    }
+
+    if (!valid || !hasAtomics)
+    {
+        tulisLogRawLine("EXPORT DILEWATI: RpClump NULL / tidak valid / atomicList kosong.", false, true);
         return false;
     }
 
-    bool atomicFault = false;
-    int atomicCountPre = hitungAtomicAman(clumpClean, &atomicFault);
-    if (atomicFault || atomicCountPre == 0)
+    // 1. Walk manual atomicList + deteksi siklus (100% aman, tidak memanggil kode game)
+    tulisLogRawLine("STEP BEFORE inspectAtomicListManual", false, true);
+    AtomicWalkReport walkRep = inspectAtomicListManual(clumpClean, gCfg.preFlightDump);
+
+    // 2. Pre-flight hex dump ke DffUnlock_recon.txt SEBELUM pemanggilan fungsi RW apapun
+    if (gCfg.preFlightDump)
     {
-        std::string alasan = atomicFault ? "SIGSEGV saat iterasi atomic" : "0 atomic di RpClump";
-        tulisDiagnostikGagalKeRecon(info, clumpClean, labelSuf.c_str(), alasan);
-        tulisLog(("EXPORT BATAL: " + alasan).c_str());
+        tulisLogRawLine("STEP BEFORE PreFlightDump", false, true);
+        tulisDumpStrukturZeroMalloc(info, clumpClean, rootFrame, walkRep.firstLink,
+                                    "PREFLIGHT", labelSuf.c_str(), "sebelum_RW");
+        tulisLogRawLine("STEP AFTER PreFlightDump", false, true);
+    }
+
+    // 3. Validasi atomicList (opsional lewati RpClumpForAllAtomics via SkipForAllAtomics=1)
+    int atomicCountPre = walkRep.count;
+    if (walkRep.hasCycle)
+    {
+        tulisLogRawLine("EXPORT BATAL: siklus pointer terdeteksi di atomicList (manual walk).", false, true);
         return false;
     }
 
+    if (gCfg.skipForAllAtomics)
+    {
+        tulisLogRawLine("SKIP RpClumpForAllAtomics (SkipForAllAtomics=1)", false, true);
+        if (atomicCountPre == 0 && !gCfg.dryRunStream)
+        {
+            tulisLogRawLine("EXPORT BATAL: 0 atomic dari manual walk.", false, true);
+            return false;
+        }
+    }
+    else
+    {
+        bool atomicFault = false;
+        int cbCount = hitungAtomicAman(clumpClean, &atomicFault);
+        if (atomicFault || (cbCount <= 0 && !gCfg.dryRunStream))
+        {
+            std::string alasan = atomicFault ? "SIGSEGV/SIGBUS saat RpClumpForAllAtomics" : "0 atomic di RpClump";
+            tulisDumpStrukturZeroMalloc(info, clumpClean, rootFrame, walkRep.firstLink,
+                                        "DIAG", labelSuf.c_str(), alasan.c_str());
+            tulisLogRawLine(("EXPORT BATAL: " + alasan).c_str(), false, true);
+            return false;
+        }
+        atomicCountPre = cbCount;
+    }
+
+    // 4. Nama frame BFS (hanya bila InjectNodeName=1)
     std::vector<std::string> fbNames;
     std::vector<std::int32_t> fbParents;
     if (gCfg.injectNodeName && rootFrame != 0)
+    {
+        tulisLogRawLine("STEP BEFORE kumpulkanNamaFrameBFS", false, true);
         kumpulkanNamaFrameBFS(rootFrame, &fbNames, &fbParents);
+        tulisLogRawLine("STEP AFTER kumpulkanNamaFrameBFS", false, true);
+    }
+
+    // 5. Jalankan stream write (atau dry-run stream)
+    std::string baseName = bersihkanNamaFile(info.modelName, info.modelId) + tagSuf;
+    std::string rawPath = buatPathUnik(gPathOutDir, baseName + "_raw", ".dff");
 
     std::vector<std::uint8_t> rawBuf;
     std::string writeErr;
-    if (!jalankanClumpStreamWriteAman(clumpClean, &rawBuf, &writeErr))
+    bool dryOk = false;
+    if (!jalankanClumpStreamWriteAman(clumpClean, rawPath, &rawBuf, &dryOk, &writeErr))
     {
-        tulisDiagnostikGagalKeRecon(info, clumpClean, labelSuf.c_str(), writeErr);
-        tulisLog(("EXPORT GAGAL (" + labelSuf + "): " + writeErr).c_str());
+        tulisDumpStrukturZeroMalloc(info, clumpClean, rootFrame, walkRep.firstLink,
+                                    "DIAG", labelSuf.c_str(), writeErr.c_str());
+        tulisLogRawLine(("EXPORT GAGAL (" + labelSuf + "): " + writeErr).c_str(), false, true);
         return false;
     }
 
-    std::string baseName = bersihkanNamaFile(info.modelName, info.modelId) + tagSuf;
-    if (gCfg.simpanRaw)
+    if (gCfg.dryRunStream && dryOk)
     {
-        std::string rawPath = buatPathUnik(gPathOutDir, baseName + "_raw", ".dff");
-        std::string err;
-        tulisFileBiner(rawPath, rawBuf.data(), rawBuf.size(), &err);
+        if (outDryRunOk != nullptr) *outDryRunOk = true;
+        tulisLogRawLine("DRYRUN STREAM SELESAI OK (tanpa RpClumpStreamWrite).", false, true);
+        return true;
     }
 
+    // Bila backend bukan rwSTREAMFILENAME (backend 0/2) dan SimpanRaw=1, tulis file _raw.dff sekarang
+    if (gCfg.simpanRaw && gCfg.streamBackend != 1)
+    {
+        tulisLogRawLine("STEP BEFORE simpan _raw.dff", false, true);
+        std::string err;
+        bool okRaw = tulisFileBiner(rawPath, rawBuf.data(), rawBuf.size(), &err);
+        tulisLogRawLine(okRaw ? "STEP AFTER simpan _raw.dff OK" : "STEP AFTER simpan _raw.dff GAGAL", false, true);
+    }
+
+    // 6. Sanitize DFF buffer
+    {
+        char smsg[128];
+        StackBuf sb(smsg, sizeof(smsg));
+        sb.addStr("STEP BEFORE sanitizeDffBuffer rawBytes=");
+        sb.addU64(rawBuf.size());
+        tulisLogRawLine(sb.buf, false, true);
+    }
     std::vector<std::uint8_t> cleanBuf;
     SanitizeStats st;
     bool sanOk = sanitizeDffBuffer(rawBuf, fbNames, fbParents, &cleanBuf, &st);
     const std::vector<std::uint8_t>& finalBuf = sanOk ? cleanBuf : rawBuf;
+    {
+        char amsg[160];
+        StackBuf sb(amsg, sizeof(amsg));
+        sb.addStr("STEP AFTER sanitizeDffBuffer ok=");
+        sb.addI64(sanOk ? 1 : 0);
+        sb.addStr(" cleanBytes=");
+        sb.addU64(finalBuf.size());
+        tulisLogRawLine(sb.buf, false, true);
+    }
 
+    // 7. Simpan DFF hasil akhir
     std::string dffPath = buatPathUnik(gPathOutDir, baseName, ".dff");
     std::string saveErr;
-    if (!tulisFileBiner(dffPath, finalBuf.data(), finalBuf.size(), &saveErr))
+    tulisLogRawLine("STEP BEFORE tulisFileBiner", false, true);
+    bool saveOk = tulisFileBiner(dffPath, finalBuf.data(), finalBuf.size(), &saveErr);
+    tulisLogRawLine(saveOk ? "STEP AFTER tulisFileBiner OK" : "STEP AFTER tulisFileBiner GAGAL", false, true);
+    if (!saveOk)
     {
-        tulisLog(("GAGAL SIMPAN DFF: " + saveErr).c_str());
+        tulisLogRawLine(("GAGAL SIMPAN DFF: " + saveErr).c_str(), false, true);
         return false;
     }
 
     if (st.nativeGeomCount > 0)
-        tulisDiagnostikGagalKeRecon(info, clumpClean, labelSuf.c_str(), "rpGEOMETRYNATIVE terdeteksi");
+    {
+        tulisDumpStrukturZeroMalloc(info, clumpClean, rootFrame, walkRep.firstLink,
+                                    "DIAG", labelSuf.c_str(), "rpGEOMETRYNATIVE terdeteksi");
+    }
 
-    // Simpan laporan terstruktur
     std::string repPath = dffPath.substr(0, dffPath.size() - 4) + "_unlock_report.txt";
     FILE* rf = std::fopen(repPath.c_str(), "w");
     if (rf != nullptr)
     {
-        std::fprintf(rf, "=== DFF UNLOCK v0.2 REPORT ===\n");
+        std::fprintf(rf, "=== DFF UNLOCK v0.3 REPORT ===\n");
         std::fprintf(rf, "Model ID     : %u (%s / %s)\n",
                      static_cast<unsigned>(info.modelId),
                      info.modelName.empty() ? "-" : info.modelName.c_str(),
@@ -2530,8 +3655,9 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
         std::fprintf(rf, "Stream Info  : img=%u pos=%u sz=%u state=%u\n",
                      static_cast<unsigned>(info.imgId), info.cdPosn, info.cdSize,
                      static_cast<unsigned>(info.streamState));
-        std::fprintf(rf, "Sumber Clump : %s @ 0x%llX (preAtomics=%d)\n",
-                     labelSuf.c_str(), static_cast<unsigned long long>(clumpClean), atomicCountPre);
+        std::fprintf(rf, "Sumber Clump : %s @ 0x%llX (preAtomics=%d, backend=%d)\n",
+                     labelSuf.c_str(), static_cast<unsigned long long>(clumpClean),
+                     atomicCountPre, gCfg.streamBackend);
         std::fprintf(rf, "Output DFF   : %s\n", dffPath.c_str());
         std::fprintf(rf, "Ukuran       : raw=%zu byte -> clean=%zu byte\n", rawBuf.size(), finalBuf.size());
         std::fprintf(rf, "Sanitizer    : %s | stampVer=%u | binMeshStrip->List=%u | degenRemoved=%u\n",
@@ -2586,7 +3712,7 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
                   labelSuf.c_str(), static_cast<unsigned>(info.modelId),
                   rawBuf.size(), finalBuf.size(), st.geoms.size(),
                   st.binMeshConverted, st.strippedExtChunks, st.nativeGeomCount, dffPath.c_str());
-    tulisLog(logBuf);
+    tulisLogRawLine(logBuf, false, true);
 
     if (outSavedDff != nullptr) *outSavedDff = dffPath;
     return true;
@@ -2597,13 +3723,13 @@ static void prosesUnlockKendaraan(void* ent, int mode, int kind)
     ++gExportCounter;
     if (ent == nullptr)
     {
-        tulisLog("EXPORT BATAL: tidak ada target kendaraan.");
+        tulisLogRawLine("EXPORT BATAL: tidak ada target kendaraan.", false, true);
         antreToast(false, "Tidak ada kendaraan di dekat/dipakai.");
         return;
     }
 
     InfoTargetVeh info = kumpulkanInfoTarget(ent);
-    char startBuf[240];
+    char startBuf[260];
     std::snprintf(startBuf, sizeof(startBuf),
                   "MULAI EXPORT #%d mode=%d kind=%s id=%u name=%s ent=0x%llX tpl=0x%llX inst=0x%llX",
                   gExportCounter, mode, namaJenisKendaraan(kind),
@@ -2612,28 +3738,35 @@ static void prosesUnlockKendaraan(void* ent, int mode, int kind)
                   static_cast<unsigned long long>(info.entAddr),
                   static_cast<unsigned long long>(info.templateClump),
                   static_cast<unsigned long long>(info.instanceClump));
-    tulisLog(startBuf);
+    tulisLogRawLine(startBuf, false, true);
 
     int berhasil = 0;
+    bool dryRunAnyOk = false;
     std::string lastPath;
 
     if (gCfg.sumberClump == 2)
     {
-        if (eksporSatuClump(info, info.templateClump, "_tpl", "TEMPLATE", &lastPath)) ++berhasil;
-        if (eksporSatuClump(info, info.instanceClump, "_inst", "INSTANCE", &lastPath)) ++berhasil;
+        bool d1 = false, d2 = false;
+        if (eksporSatuClump(info, info.templateClump, "_tpl", "TEMPLATE", &d1, &lastPath)) ++berhasil;
+        if (eksporSatuClump(info, info.instanceClump, "_inst", "INSTANCE", &d2, &lastPath)) ++berhasil;
+        dryRunAnyOk = (d1 || d2);
     }
     else if (gCfg.sumberClump == 1)
     {
-        if (eksporSatuClump(info, info.instanceClump, "", "INSTANCE", &lastPath)) ++berhasil;
-        else if (eksporSatuClump(info, info.templateClump, "_tpl", "TEMPLATE", &lastPath)) ++berhasil;
+        if (eksporSatuClump(info, info.instanceClump, "", "INSTANCE", &dryRunAnyOk, &lastPath)) ++berhasil;
+        else if (eksporSatuClump(info, info.templateClump, "_tpl", "TEMPLATE", &dryRunAnyOk, &lastPath)) ++berhasil;
     }
     else
     {
-        if (eksporSatuClump(info, info.templateClump, "", "TEMPLATE", &lastPath)) ++berhasil;
-        else if (eksporSatuClump(info, info.instanceClump, "_inst", "INSTANCE", &lastPath)) ++berhasil;
+        if (eksporSatuClump(info, info.templateClump, "", "TEMPLATE", &dryRunAnyOk, &lastPath)) ++berhasil;
+        else if (eksporSatuClump(info, info.instanceClump, "_inst", "INSTANCE", &dryRunAnyOk, &lastPath)) ++berhasil;
     }
 
-    if (berhasil > 0)
+    if (gCfg.dryRunStream)
+    {
+        antreToast(true, dryRunAnyOk ? "DryRun Stream OK! Cek DffUnlock_log." : "DryRun gagal! Cek log & recon.");
+    }
+    else if (berhasil > 0)
     {
         std::size_t slash = lastPath.find_last_of('/');
         std::string fname = (slash != std::string::npos) ? lastPath.substr(slash + 1) : lastPath;
@@ -3059,7 +4192,7 @@ static void buatTombolDiUI(void*)
         std::snprintf(buf, sizeof(buf), "Tombol UNLOCK siap! pos=(%d,%d) sz=%dx%d WM=%d",
                       targetX, targetY, wPx, hPx, berhasilWM ? 1 : 0);
         tulisLog(buf);
-        antreToast(false, "DffUnlock v0.2 siap!");
+        antreToast(false, "DffUnlock v0.3 siap!");
         kurasAntreanToastDiUI(env, gActivityRef);
     }
     else
@@ -3175,7 +4308,7 @@ static void pollTombolDiUI(void*)
     {
         if (gBisaDoVibro) aml->DoVibro(25);
         gMintaExport.store(true);
-        tulisLog("TOMBOL UNLOCK DIKETUK (UI)");
+        tulisLogRawLine("TOMBOL UNLOCK DIKETUK (UI)", false, true);
     }
 }
 
@@ -3202,7 +4335,7 @@ static void prosesMultiTouchUnlock(double sekarang)
                     gLastTouchHitMs.store(waktuSekarangMs());
                     gMintaVibro.store(true);
                     gMintaExport.store(true);
-                    tulisLog("TOMBOL UNLOCK DIKETUK (multi-touch)");
+                    tulisLogRawLine("TOMBOL UNLOCK DIKETUK (multi-touch)", false, true);
                 }
             }
         }
@@ -3289,8 +4422,11 @@ extern "C" void OnModLoad()
     gPathLog = gPathConfigDir + "DffUnlock_log.txt";
     gPathRecon = gPathConfigDir + "DffUnlock_recon.txt";
 
-    tulisLog("=== DFF UNLOCK v0.2 DIMUAT ===", true);
-    tulisRecon("=== DFF UNLOCK v0.2 DIAGNOSTIK ===", true);
+    salinCStrAman(gPathLogCStr, sizeof(gPathLogCStr), gPathLog.c_str());
+    salinCStrAman(gPathReconCStr, sizeof(gPathReconCStr), gPathRecon.c_str());
+
+    tulisLogRawLine("=== DFF UNLOCK v0.3 DIMUAT ===", true, true);
+    tulisReconRawLine("=== DFF UNLOCK v0.3 DIAGNOSTIK ===", true, true);
     muatConfig(gPathIni);
     cekSemuaSlotAML();
     siapkanFolderOutput();
@@ -3322,9 +4458,10 @@ extern "C" void OnModLoad()
         reinterpret_cast<void*>(addrProcess),
         reinterpret_cast<void*>(Hook_CGameProcess),
         reinterpret_cast<void**>(&Orig_CGameProcess));
-    tulisLog((ok && Orig_CGameProcess != nullptr)
-             ? "Hook CGame::Process() BERHASIL dipasang!"
-             : "GAGAL memasang Hook CGame::Process().");
+    tulisLogRawLine((ok && Orig_CGameProcess != nullptr)
+                    ? "Hook CGame::Process() BERHASIL dipasang!"
+                    : "GAGAL memasang Hook CGame::Process().",
+                    false, true);
 
-    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.2 loaded.");
+    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.3 loaded.");
 }
