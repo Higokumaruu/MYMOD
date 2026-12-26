@@ -34,7 +34,7 @@
 #include <ucontext.h>
 #include <vector>
 
-MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.7, Higokumaruu)
+MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.8, Higokumaruu)
 NEEDGAME(com.rockstargames.gtasa)
 
 // =======================================================
@@ -69,7 +69,7 @@ struct PengaturanDffUnlock
     bool simpanRaw = false;
     bool injectNodeName = false;
 
-    // [Diag] v0.7
+    // [Diag] v0.8
     bool preFlightDump = true;
     bool skipForAllAtomics = true;
     bool dryRunStream = false;
@@ -80,7 +80,10 @@ struct PengaturanDffUnlock
     bool dumpOpcodes = true;
     bool dumpAllAtomics = true;
     bool dumpOnly = false;
-    
+    bool dumpCrashDetail = true;
+    bool dumpNativeDetail = true;
+    bool dumpStreamStruct = true;
+    bool dumpAutoTargetOp = true;
 };
 
 static PengaturanDffUnlock gCfg;
@@ -881,10 +884,12 @@ static void buatConfigBawaan(const std::string& pathIni)
     std::fprintf(f, "[Export]\nSumberClump=%d\nBinMeshTriList=%d\nStripJunkExt=%d\nStampRwVersion=%d\nSimpanRaw=%d\nInjectNodeName=%d\n\n",
                  gCfg.sumberClump, gCfg.binMeshTriList ? 1 : 0, gCfg.stripJunkExt ? 1 : 0,
                  gCfg.stampRwVersion ? 1 : 0, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0);
-        std::fprintf(f, "[Diag]\nPreFlightDump=%d\nSkipForAllAtomics=%d\nDryRunStream=%d\nStreamBackend=%d\nBreadcrumbFsync=%d\nMaxWriteCalls=%d\nMaxSkipCalls=%d\nDumpOpcodes=%d\nDumpAllAtomics=%d\nDumpOnly=%d\n",
+    std::fprintf(f, "[Diag]\nPreFlightDump=%d\nSkipForAllAtomics=%d\nDryRunStream=%d\nStreamBackend=%d\nBreadcrumbFsync=%d\nMaxWriteCalls=%d\nMaxSkipCalls=%d\nDumpOpcodes=%d\nDumpAllAtomics=%d\nDumpOnly=%d\nDumpCrashDetail=%d\nDumpNativeDetail=%d\nDumpStreamStruct=%d\nDumpAutoTargetOp=%d\n",
                  gCfg.preFlightDump ? 1 : 0, gCfg.skipForAllAtomics ? 1 : 0, gCfg.dryRunStream ? 1 : 0,
                  gCfg.streamBackend, gCfg.breadcrumbFsync ? 1 : 0, gCfg.maxWriteCalls, gCfg.maxSkipCalls,
-                 gCfg.dumpOpcodes ? 1 : 0, gCfg.dumpAllAtomics ? 1 : 0, gCfg.dumpOnly ? 1 : 0);
+                 gCfg.dumpOpcodes ? 1 : 0, gCfg.dumpAllAtomics ? 1 : 0, gCfg.dumpOnly ? 1 : 0,
+                 gCfg.dumpCrashDetail ? 1 : 0, gCfg.dumpNativeDetail ? 1 : 0,
+                 gCfg.dumpStreamStruct ? 1 : 0, gCfg.dumpAutoTargetOp ? 1 : 0);
     std::fclose(f);
 }
 
@@ -900,8 +905,12 @@ static void terapkanKeyDiag(const std::string& k, const std::string& v)
     else if (k == "DumpOpcodes") gCfg.dumpOpcodes = (std::atoi(v.c_str()) != 0);
     else if (k == "DumpAllAtomics") gCfg.dumpAllAtomics = (std::atoi(v.c_str()) != 0);
     else if (k == "DumpOnly") gCfg.dumpOnly = (std::atoi(v.c_str()) != 0);
-    
+    else if (k == "DumpCrashDetail") gCfg.dumpCrashDetail = (std::atoi(v.c_str()) != 0);
+    else if (k == "DumpNativeDetail") gCfg.dumpNativeDetail = (std::atoi(v.c_str()) != 0);
+    else if (k == "DumpStreamStruct") gCfg.dumpStreamStruct = (std::atoi(v.c_str()) != 0);
+    else if (k == "DumpAutoTargetOp") gCfg.dumpAutoTargetOp = (std::atoi(v.c_str()) != 0);
 }
+
 
 static void muatConfig(const std::string& pathIni)
 {
@@ -1353,13 +1362,15 @@ static void muatSimbolDasarDanExport(void* handle)
                   gFnGetPipelineID != nullptr);
     tulisLog(buf);
 
-        std::snprintf(buf, sizeof(buf),
-                  "DIAG_CFG PreFlight=%d SkipForAll=%d DryRun=%d Backend=%d Fsync=%d MaxW=%d MaxSkip=%d Sumber=%d Raw=%d Inject=%d DumpOp=%d DumpAt=%d DumpOnly=%d",
+    std::snprintf(buf, sizeof(buf),
+                  "DIAG_CFG PreFlight=%d SkipForAll=%d DryRun=%d Backend=%d Fsync=%d MaxW=%d MaxSkip=%d Sumber=%d Raw=%d Inject=%d DumpOp=%d DumpAt=%d DumpOnly=%d Crash=%d Nat=%d Strm=%d AutoOp=%d",
                   gCfg.preFlightDump ? 1 : 0, gCfg.skipForAllAtomics ? 1 : 0,
                   gCfg.dryRunStream ? 1 : 0, gCfg.streamBackend,
                   gCfg.breadcrumbFsync ? 1 : 0, gCfg.maxWriteCalls, gCfg.maxSkipCalls,
                   gCfg.sumberClump, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0,
-                  gCfg.dumpOpcodes ? 1 : 0, gCfg.dumpAllAtomics ? 1 : 0, gCfg.dumpOnly ? 1 : 0);
+                  gCfg.dumpOpcodes ? 1 : 0, gCfg.dumpAllAtomics ? 1 : 0, gCfg.dumpOnly ? 1 : 0,
+                  gCfg.dumpCrashDetail ? 1 : 0, gCfg.dumpNativeDetail ? 1 : 0,
+                  gCfg.dumpStreamStruct ? 1 : 0, gCfg.dumpAutoTargetOp ? 1 : 0);
     tulisLogRawLine(buf, false, true);
 }
 
@@ -1647,7 +1658,7 @@ static InfoTargetVeh kumpulkanInfoTarget(void* ent)
 }
 
 // =======================================================
-// 9. SIGNAL-SAFE & ISOLASI STREAM (v0.7 — ARM64 TBI tag-preserving)
+// 9. SIGNAL-SAFE & ISOLASI STREAM (v0.8 — TBI-preserving + ucontext crash dump)
 // =======================================================
 struct MemStreamState
 {
@@ -1889,6 +1900,193 @@ static pthread_t sGuardTid{};
 static struct sigaction sOldSegv{};
 static struct sigaction sOldBus{};
 
+struct GuardCrashSnapshot
+{
+    volatile sig_atomic_t valid;
+    int sig;
+    int siCode;
+    std::uintptr_t faultAddrRaw;
+    std::uintptr_t faultAddrClean;
+    pid_t tid;
+    int hasUctx;
+    std::uint64_t pc;
+    std::uint64_t lr;
+    std::uint64_t fp;
+    std::uint64_t sp;
+    std::uint64_t pstate;
+    std::uint64_t regs[29];
+    int btCount;
+    std::uint64_t btAddrs[12];
+    int pcInsValid;
+    unsigned char pcIns[4];
+    std::uint64_t insBase;
+    std::size_t insLen;
+    unsigned char insBytes[0x40];
+    std::uint64_t lrInsBase;
+    std::size_t lrInsLen;
+    unsigned char lrInsBytes[0x20];
+    std::uint64_t spBase;
+    std::size_t spLen;
+    unsigned char spBytes[0x80];
+    std::uint64_t x0Base;
+    std::size_t x0Len;
+    unsigned char x0Bytes[0x40];
+    std::uint64_t x1Base;
+    std::size_t x1Len;
+    unsigned char x1Bytes[0x40];
+    std::uint64_t x8Base;
+    std::size_t x8Len;
+    unsigned char x8Bytes[0x40];
+};
+
+static GuardCrashSnapshot sCrashSnap{};
+
+static void resetCrashSnap()
+{
+    sCrashSnap.valid = 0;
+    sCrashSnap.sig = 0;
+    sCrashSnap.siCode = 0;
+    sCrashSnap.faultAddrRaw = 0;
+    sCrashSnap.faultAddrClean = 0;
+    sCrashSnap.tid = 0;
+    sCrashSnap.hasUctx = 0;
+    sCrashSnap.pc = 0;
+    sCrashSnap.lr = 0;
+    sCrashSnap.fp = 0;
+    sCrashSnap.sp = 0;
+    sCrashSnap.pstate = 0;
+    for (int i = 0; i < 29; ++i) sCrashSnap.regs[i] = 0;
+    sCrashSnap.btCount = 0;
+    for (int i = 0; i < 12; ++i) sCrashSnap.btAddrs[i] = 0;
+    sCrashSnap.pcInsValid = 0;
+    for (int i = 0; i < 4; ++i) sCrashSnap.pcIns[i] = 0;
+    sCrashSnap.insBase = 0;
+    sCrashSnap.insLen = 0;
+    sCrashSnap.lrInsBase = 0;
+    sCrashSnap.lrInsLen = 0;
+    sCrashSnap.spBase = 0;
+    sCrashSnap.spLen = 0;
+    sCrashSnap.x0Base = 0;
+    sCrashSnap.x0Len = 0;
+    sCrashSnap.x1Base = 0;
+    sCrashSnap.x1Len = 0;
+    sCrashSnap.x8Base = 0;
+    sCrashSnap.x8Len = 0;
+}
+
+static std::size_t snapChunkAmanV8(std::uintptr_t rawAddr, unsigned char* dst, std::size_t maxLen)
+{
+    const std::uintptr_t clean = stripTbiPtr(rawAddr);
+    if (clean <= 0x10000ULL || dst == nullptr || maxLen == 0) return 0;
+    std::size_t got = 0;
+    while (got < maxLen)
+    {
+        const std::size_t step = ((maxLen - got) < 16u) ? (maxLen - got) : 16u;
+        if (!bacaMemAman(clean + got, dst + got, step)) break;
+        got += step;
+    }
+    return got;
+}
+
+static void addHexOffU8V8(StackBuf& sb, std::size_t off)
+{
+    if (off < 0x10u)
+    {
+        sb.addChar('0');
+        sb.addHex64(static_cast<std::uint64_t>(off), false);
+    }
+    else
+    {
+        sb.addHex64(static_cast<std::uint64_t>(off), false);
+    }
+}
+
+static const char* namaBasenameV8(const char* path)
+{
+    if (path == nullptr) return "?";
+    const char* last = path;
+    for (const char* p = path; *p != '\0'; ++p)
+    {
+        if (*p == '/') last = p + 1;
+    }
+    return last;
+}
+
+static const char* namaSiCodeV8(int sig, int code)
+{
+    if (sig == SIGSEGV)
+    {
+        switch (code)
+        {
+            case SEGV_MAPERR: return "SEGV_MAPERR";
+            case SEGV_ACCERR: return "SEGV_ACCERR";
+#ifdef SEGV_BNDERR
+            case SEGV_BNDERR: return "SEGV_BNDERR";
+#endif
+#ifdef SEGV_PKUERR
+            case SEGV_PKUERR: return "SEGV_PKUERR";
+#endif
+            default: return "SEGV_OTHER";
+        }
+    }
+    if (sig == SIGBUS)
+    {
+        switch (code)
+        {
+            case BUS_ADRALN: return "BUS_ADRALN";
+            case BUS_ADRERR: return "BUS_ADRERR";
+            case BUS_OBJERR: return "BUS_OBJERR";
+            default: return "BUS_OTHER";
+        }
+    }
+    return "OTHER";
+}
+
+static void addLibOffRangeV8(StackBuf& sb, std::uint64_t rawVal, std::uint64_t libBase)
+{
+    const std::uint64_t clean = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(rawVal)));
+    if (libBase != 0 && clean >= libBase && (clean - libBase) < 0x4000000ULL)
+    {
+        sb.addStr("(+");
+        sb.addHex64(clean - libBase);
+        sb.addChar(')');
+    }
+}
+
+static void addDlAnnotV8(StackBuf& sb, std::uint64_t rawAddr, std::uint64_t libBase)
+{
+    const std::uintptr_t clean = stripTbiPtr(static_cast<std::uintptr_t>(rawAddr));
+    addLibOffRangeV8(sb, clean, libBase);
+    if (clean <= 0x10000ULL) return;
+    Dl_info dli{};
+    if (dladdr(reinterpret_cast<const void*>(clean), &dli) != 0 && dli.dli_fname != nullptr)
+    {
+        sb.addChar('[');
+        sb.addStr(namaBasenameV8(dli.dli_fname));
+        if (dli.dli_sname != nullptr)
+        {
+            sb.addChar(':');
+            sb.addStr(dli.dli_sname);
+            const std::uintptr_t sbase = stripTbiPtr(reinterpret_cast<std::uintptr_t>(dli.dli_saddr));
+            if (sbase != 0 && clean >= sbase)
+            {
+                sb.addChar('+');
+                sb.addHex64(static_cast<std::uint64_t>(clean - sbase));
+            }
+        }
+        else if (dli.dli_fbase != nullptr)
+        {
+            const std::uintptr_t fbase = stripTbiPtr(reinterpret_cast<std::uintptr_t>(dli.dli_fbase));
+            if (clean >= fbase)
+            {
+                sb.addStr("+");
+                sb.addHex64(static_cast<std::uint64_t>(clean - fbase));
+            }
+        }
+        sb.addChar(']');
+    }
+}
+
 static void guardSigHandler(int sig, siginfo_t* info, void* ctx)
 {
     if (sGuardAktif && pthread_equal(pthread_self(), sGuardTid))
@@ -1896,8 +2094,79 @@ static void guardSigHandler(int sig, siginfo_t* info, void* ctx)
         sGuardAktif = 0;
         sGuardSigNum = sig;
         sGuardFaultAddr = (info != nullptr) ? reinterpret_cast<std::uintptr_t>(info->si_addr) : 0;
+
+        resetCrashSnap();
+        sCrashSnap.valid = 1;
+        sCrashSnap.sig = sig;
+        sCrashSnap.siCode = (info != nullptr) ? info->si_code : 0;
+        sCrashSnap.faultAddrRaw = sGuardFaultAddr;
+        sCrashSnap.faultAddrClean = stripTbiPtr(sGuardFaultAddr);
+        sCrashSnap.tid = static_cast<pid_t>(syscall(SYS_gettid));
+
+#if defined(__aarch64__)
+        if (ctx != nullptr)
+        {
+            ucontext_t* uc = reinterpret_cast<ucontext_t*>(ctx);
+            sCrashSnap.hasUctx = 1;
+            sCrashSnap.pc = static_cast<std::uint64_t>(uc->uc_mcontext.pc);
+            sCrashSnap.lr = static_cast<std::uint64_t>(uc->uc_mcontext.regs[30]);
+            sCrashSnap.fp = static_cast<std::uint64_t>(uc->uc_mcontext.regs[29]);
+            sCrashSnap.sp = static_cast<std::uint64_t>(uc->uc_mcontext.sp);
+            sCrashSnap.pstate = static_cast<std::uint64_t>(uc->uc_mcontext.pstate);
+            for (int r = 0; r < 29; ++r)
+                sCrashSnap.regs[r] = static_cast<std::uint64_t>(uc->uc_mcontext.regs[r]);
+
+            const std::uintptr_t pcClean = stripTbiPtr(static_cast<std::uintptr_t>(sCrashSnap.pc));
+            const std::uintptr_t lrClean = stripTbiPtr(static_cast<std::uintptr_t>(sCrashSnap.lr));
+            const std::uintptr_t fpClean = stripTbiPtr(static_cast<std::uintptr_t>(sCrashSnap.fp));
+            const std::uintptr_t spClean = stripTbiPtr(static_cast<std::uintptr_t>(sCrashSnap.sp));
+
+            if (pcClean > 0x10000ULL && (pcClean & 3u) == 0)
+            {
+                if (bacaMemAman(pcClean, sCrashSnap.pcIns, 4))
+                    sCrashSnap.pcInsValid = 1;
+                const std::uintptr_t startPc = (pcClean > 0x10020ULL) ? (pcClean - 0x20ULL) : pcClean;
+                sCrashSnap.insBase = static_cast<std::uint64_t>(startPc);
+                sCrashSnap.insLen = snapChunkAmanV8(startPc, sCrashSnap.insBytes, sizeof(sCrashSnap.insBytes));
+            }
+            if (lrClean > 0x10010ULL)
+            {
+                const std::uintptr_t startLr = lrClean - 0x10ULL;
+                sCrashSnap.lrInsBase = static_cast<std::uint64_t>(startLr);
+                sCrashSnap.lrInsLen = snapChunkAmanV8(startLr, sCrashSnap.lrInsBytes, sizeof(sCrashSnap.lrInsBytes));
+            }
+            if (spClean > 0x10000ULL)
+            {
+                sCrashSnap.spBase = static_cast<std::uint64_t>(spClean);
+                sCrashSnap.spLen = snapChunkAmanV8(spClean, sCrashSnap.spBytes, sizeof(sCrashSnap.spBytes));
+            }
+            sCrashSnap.x0Base = sCrashSnap.regs[0];
+            sCrashSnap.x0Len = snapChunkAmanV8(static_cast<std::uintptr_t>(sCrashSnap.regs[0]), sCrashSnap.x0Bytes, sizeof(sCrashSnap.x0Bytes));
+            sCrashSnap.x1Base = sCrashSnap.regs[1];
+            sCrashSnap.x1Len = snapChunkAmanV8(static_cast<std::uintptr_t>(sCrashSnap.regs[1]), sCrashSnap.x1Bytes, sizeof(sCrashSnap.x1Bytes));
+            sCrashSnap.x8Base = sCrashSnap.regs[8];
+            sCrashSnap.x8Len = snapChunkAmanV8(static_cast<std::uintptr_t>(sCrashSnap.regs[8]), sCrashSnap.x8Bytes, sizeof(sCrashSnap.x8Bytes));
+
+            std::uintptr_t curFp = fpClean;
+            for (int i = 0; i < 12; ++i)
+            {
+                if (curFp <= 0x10000ULL || (curFp & 7u) != 0) break;
+                std::uint64_t pair[2] = {};
+                if (!bacaMemAman(curFp, pair, sizeof(pair))) break;
+                const std::uintptr_t nextFp = stripTbiPtr(static_cast<std::uintptr_t>(pair[0]));
+                const std::uint64_t retAddr = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(pair[1])));
+                sCrashSnap.btAddrs[sCrashSnap.btCount++] = retAddr;
+                if (nextFp <= curFp || (nextFp - curFp) > 0x100000ULL) break;
+                curFp = nextFp;
+            }
+        }
+#else
+        (void)ctx;
+#endif
         siglongjmp(sGuardEnv, 1);
     }
+
+    const int savedErrno = errno;
     const struct sigaction& old = (sig == SIGBUS) ? sOldBus : sOldSegv;
     if ((old.sa_flags & SA_SIGINFO) != 0 && old.sa_sigaction != nullptr)
         old.sa_sigaction(sig, info, ctx);
@@ -1908,12 +2177,14 @@ static void guardSigHandler(int sig, siginfo_t* info, void* ctx)
         sigaction(sig, &old, nullptr);
         raise(sig);
     }
+    errno = savedErrno;
 }
 
 static void pasangGuardSinyal(const char* stage)
 {
     sGuardSigNum = 0;
     sGuardFaultAddr = 0;
+    resetCrashSnap();
     sGuardStage = (stage != nullptr) ? stage : "unknown";
     sGuardTid = pthread_self();
 
@@ -1933,18 +2204,194 @@ static void lepasGuardSinyal()
     sigaction(SIGBUS, &sOldBus, nullptr);
 }
 
+static void tulisBytesSnapKeFdV8(int fd, const char* tag, std::uint64_t baseRaw,
+                                 const unsigned char* data, std::size_t len)
+{
+    if (fd < 0 || data == nullptr || len == 0) return;
+    const std::uintptr_t baseClean = stripTbiPtr(static_cast<std::uintptr_t>(baseRaw));
+    char line[256];
+    for (std::size_t off = 0; off < len; off += 16)
+    {
+        const std::size_t chunk = ((len - off) < 16u) ? (len - off) : 16u;
+        StackBuf sb(line, sizeof(line));
+        sb.addStr(tag);
+        sb.addStr(" @");
+        sb.addHex64(static_cast<std::uint64_t>(baseClean + off));
+        sb.addStr(": ");
+        sb.addBytesHex(data + off, chunk, true);
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+}
+
+static void tulisCodeWindowPostJumpV8(int fd, const char* tag, std::uint64_t rawCenter,
+                                      std::size_t backBytes, std::size_t totalBytes, std::uint64_t libBase)
+{
+    std::uintptr_t center = stripTbiPtr(static_cast<std::uintptr_t>(rawCenter));
+    if (fd < 0 || center <= 0x10000ULL + backBytes) return;
+    std::uintptr_t start = (center - backBytes) & ~static_cast<std::uintptr_t>(3u);
+    char line[256];
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr(tag);
+        sb.addStr(" start=");
+        sb.addHex64(static_cast<std::uint64_t>(start));
+        addLibOffRangeV8(sb, static_cast<std::uint64_t>(start), libBase);
+        sb.addStr(" len=");
+        sb.addU64(totalBytes);
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+    unsigned char tmp[16] = {};
+    for (std::size_t off = 0; off < totalBytes; off += 16)
+    {
+        const std::size_t chunk = ((totalBytes - off) < 16u) ? (totalBytes - off) : 16u;
+        if (!bacaMemAman(start + off, tmp, chunk))
+        {
+            static const char kFail[] = "  <READ_FAIL>\n";
+            (void)tulisAllFd(fd, kFail, sizeof(kFail) - 1);
+            break;
+        }
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("  +");
+        addHexOffU8V8(sb, off);
+        sb.addStr(" (");
+        sb.addHex64(static_cast<std::uint64_t>(start + off));
+        sb.addStr("): ");
+        sb.addBytesHex(tmp, chunk, true);
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+}
+
+static void tulisCrashSnapshotKeFdV8(int fd, std::uint64_t libBase, bool includeFuncDump)
+{
+    if (fd < 0) return;
+    char line[512];
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addTimestampPrefix();
+        sb.addStr("FAULT stage=");
+        sb.addStr(sGuardStage);
+        sb.addStr(" sig=");
+        sb.addI64(static_cast<std::int64_t>(sCrashSnap.valid ? sCrashSnap.sig : sGuardSigNum));
+        sb.addStr(" si_code=");
+        sb.addI64(static_cast<std::int64_t>(sCrashSnap.siCode));
+        sb.addChar('(');
+        sb.addStr(namaSiCodeV8(sCrashSnap.valid ? sCrashSnap.sig : sGuardSigNum, sCrashSnap.siCode));
+        sb.addStr(") faultAddrRaw=");
+        sb.addHex64(sCrashSnap.valid ? sCrashSnap.faultAddrRaw : sGuardFaultAddr);
+        sb.addStr(" faultAddr=");
+        sb.addHex64(sCrashSnap.valid ? sCrashSnap.faultAddrClean : stripTbiPtr(sGuardFaultAddr));
+        sb.addStr(" tid=");
+        sb.addI64(static_cast<std::int64_t>(sCrashSnap.tid));
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+
+    if (!gCfg.dumpCrashDetail || !sCrashSnap.valid || !sCrashSnap.hasUctx)
+        return;
+
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("[CRASH_HDR] PC=");
+        sb.addHex64(sCrashSnap.pc);
+        addDlAnnotV8(sb, sCrashSnap.pc, libBase);
+        sb.addStr(" LR=");
+        sb.addHex64(sCrashSnap.lr);
+        addDlAnnotV8(sb, sCrashSnap.lr, libBase);
+        sb.addStr(" FP=");
+        sb.addHex64(sCrashSnap.fp);
+        sb.addStr(" SP=");
+        sb.addHex64(sCrashSnap.sp);
+        sb.addStr(" PSTATE=");
+        sb.addHex64(sCrashSnap.pstate);
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+
+    for (int baseR = 0; baseR < 29; baseR += 4)
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("[CRASH_REG] ");
+        for (int r = baseR; r < baseR + 4 && r < 29; ++r)
+        {
+            sb.addChar('x');
+            sb.addU64(static_cast<std::uint64_t>(r));
+            sb.addChar('=');
+            sb.addHex64(sCrashSnap.regs[r]);
+            addLibOffRangeV8(sb, sCrashSnap.regs[r], libBase);
+            sb.addChar(' ');
+        }
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+
+    if (sCrashSnap.pcInsValid)
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("[CRASH_PC_INS] ");
+        sb.addBytesHex(sCrashSnap.pcIns, 4, true);
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+    tulisBytesSnapKeFdV8(fd, "[CRASH_INS]", sCrashSnap.insBase, sCrashSnap.insBytes, sCrashSnap.insLen);
+    tulisBytesSnapKeFdV8(fd, "[CRASH_LR_INS]", sCrashSnap.lrInsBase, sCrashSnap.lrInsBytes, sCrashSnap.lrInsLen);
+    tulisBytesSnapKeFdV8(fd, "[CRASH_SP]", sCrashSnap.spBase, sCrashSnap.spBytes, sCrashSnap.spLen);
+    tulisBytesSnapKeFdV8(fd, "[CRASH_X0]", sCrashSnap.x0Base, sCrashSnap.x0Bytes, sCrashSnap.x0Len);
+    tulisBytesSnapKeFdV8(fd, "[CRASH_X1]", sCrashSnap.x1Base, sCrashSnap.x1Bytes, sCrashSnap.x1Len);
+    tulisBytesSnapKeFdV8(fd, "[CRASH_X8]", sCrashSnap.x8Base, sCrashSnap.x8Bytes, sCrashSnap.x8Len);
+
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("[CRASH_BT]");
+        for (int i = 0; i < sCrashSnap.btCount; ++i)
+        {
+            sb.addStr(" #");
+            sb.addI64(i);
+            sb.addChar('=');
+            sb.addHex64(sCrashSnap.btAddrs[i]);
+            addDlAnnotV8(sb, sCrashSnap.btAddrs[i], libBase);
+        }
+        if (sCrashSnap.btCount == 0) sb.addStr(" (kosong)");
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+
+    if (includeFuncDump)
+    {
+        const std::uintptr_t pcClean = stripTbiPtr(static_cast<std::uintptr_t>(sCrashSnap.pc));
+        if (pcClean > 0x10040ULL)
+            tulisCodeWindowPostJumpV8(fd, "[CRASH_FUNC_PC]", sCrashSnap.pc, 0x40u, 0xC0u, libBase);
+        else
+            tulisCodeWindowPostJumpV8(fd, "[CRASH_FUNC_LR]", sCrashSnap.lr, 0x40u, 0x80u, libBase);
+    }
+}
+
 static void logFaultZeroMalloc()
 {
-    char line[256];
-    StackBuf sb(line, sizeof(line));
-    sb.addStr("FAULT stage=");
-    sb.addStr(sGuardStage);
-    sb.addStr(" sig=");
-    sb.addI64(static_cast<std::int64_t>(sGuardSigNum));
-    sb.addStr(" faultAddr=");
-    sb.addHex64(stripTbiPtr(sGuardFaultAddr));
-    tulisLogRawLine(sb.buf, false, true);
-    tulisReconRawLine(sb.buf, false, true);
+    const std::uint64_t libBase = static_cast<std::uint64_t>(gLibGtasaBase.load(std::memory_order_acquire));
+
+    if (gPathLogCStr[0] != '\0')
+    {
+        int fd = open(gPathLogCStr, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0664);
+        if (fd >= 0)
+        {
+            tulisCrashSnapshotKeFdV8(fd, libBase, true);
+            if (gCfg.breadcrumbFsync) (void)fsync(fd);
+            close(fd);
+        }
+    }
+    if (gPathReconCStr[0] != '\0')
+    {
+        int fd = open(gPathReconCStr, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0664);
+        if (fd >= 0)
+        {
+            tulisCrashSnapshotKeFdV8(fd, libBase, true);
+            if (gCfg.breadcrumbFsync) (void)fsync(fd);
+            close(fd);
+        }
+    }
     logSnapshotMemStream("FAULT_STREAM_STATE");
 }
 
@@ -2270,7 +2717,7 @@ static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameRaw,
 }
 
 // =======================================================
-// 9B. WATCHDOG SIGUSR2 & DUMPER DIAGNOSTIK v0.7 (ASYNC-SIGNAL-SAFE)
+// 9B. WATCHDOG SIGUSR2 & DUMPER DIAGNOSTIK v0.8 (ASYNC-SIGNAL-SAFE)
 // =======================================================
 static std::atomic<bool> gInClumpWrite{false};
 static std::atomic<bool> gWatchdogSigInstalled{false};
@@ -2596,8 +3043,112 @@ static void dumpNativeGeomV4(std::uintptr_t clumpAddr)
     dumpSatuPtrGeomV4(geomAddr, 0x90u, "RpGeometry.mesh(+0x90)");
     dumpSatuPtrGeomV4(geomAddr, 0x98u, "RpGeometry.repEntry(+0x98)");
 }
-static void dumpOpcodesV6()
+static void dumpHexKePathV8(const char* path, const char* label, std::uintptr_t addr, std::size_t len)
 {
+    if (path == nullptr || path[0] == '\0' || label == nullptr || len == 0) return;
+    const std::uintptr_t clean = stripTbiPtr(addr);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0664);
+    if (fd < 0) return;
+
+    char line[200];
+    if (clean <= 0x10000ULL)
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("[DUMP] ");
+        sb.addStr(label);
+        sb.addStr(" @ ");
+        sb.addHex64(clean);
+        sb.addStr(" (NULL/INVALID)\n");
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+        if (gCfg.breadcrumbFsync) (void)fsync(fd);
+        close(fd);
+        return;
+    }
+
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("[DUMP] ");
+        sb.addStr(label);
+        sb.addStr(" @ ");
+        sb.addHex64(clean);
+        sb.addStr(" (");
+        sb.addU64(len);
+        sb.addStr(" byte):\n");
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+
+    unsigned char tmp[16] = {};
+    for (std::size_t off = 0; off < len; off += 16)
+    {
+        const std::size_t chunk = ((len - off) < 16u) ? (len - off) : 16u;
+        if (!bacaMemAman(clean + off, tmp, chunk))
+        {
+            static const char kFail[] = "  <READ_FAIL>\n";
+            (void)tulisAllFd(fd, kFail, sizeof(kFail) - 1);
+            break;
+        }
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("  +");
+        addHexOffsetV4(sb, off);
+        sb.addStr(": ");
+        sb.addBytesHex(tmp, chunk, true);
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+    if (gCfg.breadcrumbFsync) (void)fsync(fd);
+    close(fd);
+}
+
+static bool decodeBlTargetA64V8(std::uintptr_t insAddr, std::uint32_t ins, std::uintptr_t* outTarget)
+{
+    if ((ins & 0xFC000000u) != 0x94000000u || outTarget == nullptr) return false;
+    std::int64_t simm = static_cast<std::int64_t>(ins & 0x03FFFFFFu);
+    if ((simm & 0x02000000LL) != 0) simm -= 0x04000000LL;
+    *outTarget = static_cast<std::uintptr_t>(static_cast<std::int64_t>(insAddr) + (simm * 4LL));
+    return true;
+}
+
+static void logBlTargetsKeReconV8(const char* srcLabel, std::uintptr_t baseAddr, std::size_t len, std::uint64_t libBase)
+{
+    if (gPathReconCStr[0] == '\0' || baseAddr <= 0x10000ULL || len < 4) return;
+    int fd = open(gPathReconCStr, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0664);
+    if (fd < 0) return;
+
+    char line[320];
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("[BL_MAP] ");
+        sb.addStr(srcLabel);
+        sb.addStr(" @ ");
+        sb.addHex64(static_cast<std::uint64_t>(baseAddr));
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+
+    for (std::size_t off = 0; off + 4 <= len; off += 4)
+    {
+        std::uint32_t ins = 0;
+        if (!bacaMemAman(baseAddr + off, &ins, 4)) break;
+        std::uintptr_t dst = 0;
+        if (!decodeBlTargetA64V8(baseAddr + off, ins, &dst)) continue;
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("  +0x");
+        sb.addHex64(static_cast<std::uint64_t>(off), false);
+        sb.addStr(" -> ");
+        sb.addHex64(static_cast<std::uint64_t>(dst));
+        addDlAnnotV8(sb, static_cast<std::uint64_t>(dst), libBase);
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+    if (gCfg.breadcrumbFsync) (void)fsync(fd);
+    close(fd);
+}
+
+static void dumpOpcodesV8()
+{
+    static bool sSudahDumpOpcodesV8 = false;
+    if (sSudahDumpOpcodesV8) return;
+
     const std::uintptr_t libBase = gLibGtasaBase.load(std::memory_order_acquire);
     const std::uintptr_t cw = stripTbiPtr(reinterpret_cast<std::uintptr_t>(gFnRpClumpStreamWrite));
     if (libBase == 0 || cw != libBase + 0x2BB23Cu)
@@ -2605,9 +3156,134 @@ static void dumpOpcodesV6()
         tulisLogRawLine("DUMP_OPCODES DILEWATI: offset RpClumpStreamWrite != +0x2BB23C", false, true);
         return;
     }
+
+    sSudahDumpOpcodesV8 = true;
+    dumpHexAmanV4("OPCODE RpClumpStreamWrite+0x00", libBase + 0x2BB23Cu, 0x180u);
+    dumpHexAmanV4("OPCODE RpClumpStreamWrite+0x180", libBase + 0x2BB3BCu, 0x100u);
     dumpHexAmanV4("OPCODE func_2BADA4", libBase + 0x2BADA4u, 0x1B8u);
     dumpHexAmanV4("OPCODE func_2BAF5C", libBase + 0x2BAF5Cu, 0x120u);
-    dumpHexAmanV4("OPCODE RpClumpStreamWrite+0x180", libBase + 0x2BB3BCu, 0x100u);
+
+    if (gCfg.dumpAutoTargetOp)
+    {
+        logBlTargetsKeReconV8("RpClumpStreamWrite+0x00", libBase + 0x2BB23Cu, 0x180u, libBase);
+        logBlTargetsKeReconV8("func_2BADA4", libBase + 0x2BADA4u, 0x1B8u, libBase);
+
+        // Decode dinamis target BL di func_2BADA4+0x70 (RpGeometryStreamGetSize)
+        std::uint32_t ins70 = 0;
+        std::uintptr_t geomSizeFn = 0;
+        if (bacaMemAman(libBase + 0x2BADA4u + 0x70u, &ins70, 4) &&
+            decodeBlTargetA64V8(libBase + 0x2BADA4u + 0x70u, ins70, &geomSizeFn))
+        {
+            char lbl[96];
+            StackBuf sb(lbl, sizeof(lbl));
+            sb.addStr("OPCODE func_2BADA4+0x70_BL(RpGeometryStreamGetSize)");
+            dumpHexAmanV4(sb.buf, geomSizeFn, 0x100u);
+        }
+    }
+}
+
+static void dumpStreamStructV8(void* stream, const RwStreamCustom* custom)
+{
+    if (!gCfg.dumpStreamStruct || stream == nullptr) return;
+    const std::uintptr_t rawS = reinterpret_cast<std::uintptr_t>(stream);
+    char line[360];
+    StackBuf sb(line, sizeof(line));
+    sb.addStr("[STREAM_CUSTOM] ptr=");
+    sb.addHex64(reinterpret_cast<std::uintptr_t>(custom));
+    if (custom != nullptr)
+    {
+        sb.addStr(" close=");
+        sb.addHex64(reinterpret_cast<std::uintptr_t>(custom->sfnclose));
+        sb.addStr(" read=");
+        sb.addHex64(reinterpret_cast<std::uintptr_t>(custom->sfnread));
+        sb.addStr(" write=");
+        sb.addHex64(reinterpret_cast<std::uintptr_t>(custom->sfnwrite));
+        sb.addStr(" skip=");
+        sb.addHex64(reinterpret_cast<std::uintptr_t>(custom->sfnskip));
+        sb.addStr(" data=");
+        sb.addHex64(reinterpret_cast<std::uintptr_t>(custom->data));
+    }
+    sb.addStr(" rawAlign=");
+    sb.addU64(static_cast<std::uint64_t>(rawS & 7u));
+    tulisLogRawLine(sb.buf, false, true);
+    dumpHexAmanV4("RwStream(after_open)", rawS, 0x60u);
+}
+
+static void dumpNativeDetailV8(std::uintptr_t clumpClean)
+{
+    if (!gCfg.dumpNativeDetail || gPathReconCStr[0] == '\0' || clumpClean <= 0x10000ULL) return;
+    const std::uintptr_t rootLink = clumpClean + 0x10u;
+    std::uintptr_t firstNode = 0;
+    if (!bacaMemAman(rootLink, &firstNode, sizeof(firstNode))) return;
+    firstNode = stripTbiPtr(firstNode);
+    if (firstNode <= 0x60ULL || firstNode == rootLink || (firstNode & 7u) != 0) return;
+
+    const std::uintptr_t atomicAddr = firstNode - 0x60u;
+    std::uintptr_t geomAddr = 0;
+    if (!bacaMemAman(atomicAddr + 0x30u, &geomAddr, sizeof(geomAddr))) return;
+    geomAddr = stripTbiPtr(geomAddr);
+    if (geomAddr <= 0x10000ULL || (geomAddr & 7u) != 0) return;
+
+    dumpHexKePathV8(gPathReconCStr, "DETAIL_RpAtomic[0](+ext)", atomicAddr, 0x100u);
+    dumpHexKePathV8(gPathReconCStr, "DETAIL_RpGeometry[0](+ext)", geomAddr, 0x100u);
+
+    std::uintptr_t matArr = 0, meshHdr = 0, repEntry = 0;
+    if (bacaMemAman(geomAddr + 0x28u, &matArr, 8))
+    {
+        matArr = stripTbiPtr(matArr);
+        if (matArr > 0x10000ULL && (matArr & 7u) == 0)
+        {
+            dumpHexKePathV8(gPathReconCStr, "DETAIL_matList.materials[0..7]", matArr, 0x40u);
+            std::uintptr_t mat0 = 0;
+            if (bacaMemAman(matArr, &mat0, 8))
+            {
+                mat0 = stripTbiPtr(mat0);
+                if (mat0 > 0x10000ULL && (mat0 & 7u) == 0)
+                {
+                    dumpHexKePathV8(gPathReconCStr, "DETAIL_RpMaterial[0]", mat0, 0x80u);
+                    std::uintptr_t candTex = 0;
+                    if (bacaMemAman(mat0, &candTex, 8))
+                    {
+                        candTex = stripTbiPtr(candTex);
+                        if (candTex > 0x10000ULL && (candTex & 7u) == 0)
+                            dumpHexKePathV8(gPathReconCStr, "DETAIL_cand_RwTexture(mat0+0x00)", candTex, 0x80u);
+                    }
+                }
+            }
+        }
+    }
+
+    if (bacaMemAman(geomAddr + 0x90u, &meshHdr, 8))
+    {
+        meshHdr = stripTbiPtr(meshHdr);
+        if (meshHdr > 0x10000ULL && (meshHdr & 7u) == 0)
+            dumpHexKePathV8(gPathReconCStr, "DETAIL_RpMeshHeader[0]", meshHdr, 0x100u);
+    }
+
+    if (bacaMemAman(geomAddr + 0x98u, &repEntry, 8))
+    {
+        repEntry = stripTbiPtr(repEntry);
+        if (repEntry > 0x10000ULL && (repEntry & 7u) == 0)
+        {
+            dumpHexKePathV8(gPathReconCStr, "DETAIL_repEntry[0]", repEntry, 0x100u);
+            std::uintptr_t repFn28 = 0;
+            const std::uint64_t libBase = static_cast<std::uint64_t>(gLibGtasaBase.load(std::memory_order_acquire));
+            if (bacaMemAman(repEntry + 0x28u, &repFn28, 8))
+            {
+                repFn28 = stripTbiPtr(repFn28);
+                if (libBase != 0 && repFn28 >= libBase && (repFn28 - libBase) < 0x4000000ULL)
+                {
+                    char line[256];
+                    StackBuf sb(line, sizeof(line));
+                    sb.addStr("[DETAIL_repEntry_fn28] ");
+                    sb.addHex64(static_cast<std::uint64_t>(repFn28));
+                    addDlAnnotV8(sb, static_cast<std::uint64_t>(repFn28), libBase);
+                    tulisReconRawLine(sb.buf, false, true);
+                    dumpHexKePathV8(gPathReconCStr, "DETAIL_repEntry_fn28_code", repFn28, 0x40u);
+                }
+            }
+        }
+    }
 }
 
 static void dumpSemuaAtomicDanGeomV6(std::uintptr_t clumpClean)
@@ -2902,9 +3578,11 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpRaw,
     {
         if (mapped != nullptr) munmap(mapped, kMaxRawBytes);
         if (outErr != nullptr)
-            *outErr = openFaulted ? "SIGSEGV/SIGBUS saat STREAM_OPEN (v0.7)." : "STREAM_OPEN mengembalikan NULL (v0.7).";
+            *outErr = openFaulted ? "SIGSEGV/SIGBUS saat STREAM_OPEN (v0.8)." : "STREAM_OPEN mengembalikan NULL (v0.8).";
         return false;
-    }
+    } 
+        dumpStreamStructV8(stream, (backend != 1) ? &custom : nullptr);
+
 
     // Mode DryRunStream=1: uji buka -> tulis 4 byte dummy -> tutup tanpa RpClumpStreamWrite
     if (gCfg.dryRunStream)
@@ -2985,14 +3663,15 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpRaw,
         if (outDryRunOk != nullptr) *outDryRunOk = true;
         return true;
     }
-    // Pre-flight dump v0.7 (sebelum watchdog diaktifkan agar I/O tidak memakan batas 1500 ms)
+    // Pre-flight dump v0.8 (sebelum watchdog diaktifkan agar I/O tidak memakan batas 1500 ms)
     if (gCfg.preFlightDump)
     {
         if (gCfg.dumpOpcodes)
-            dumpOpcodesV6();
+            dumpOpcodesV8();
         else if (gFnRpClumpStreamWrite != nullptr)
             dumpHexAmanV4("OPCODE RpClumpStreamWrite", reinterpret_cast<std::uintptr_t>(gFnRpClumpStreamWrite), 0x180);
         dumpNativeGeomV4(clumpClean);
+        dumpNativeDetailV8(clumpClean);
         if (gCfg.dumpAllAtomics)
             dumpSemuaAtomicDanGeomV6(clumpClean);
     }
@@ -3064,19 +3743,31 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpRaw,
 
     void* volatile writeRet = nullptr;
     volatile bool writeFaulted = false;
+    volatile int savedWriteSig = 0;
+    volatile int savedWriteSiCode = 0;
+    volatile std::uintptr_t savedWriteFaultRaw = 0;
+    volatile std::uint64_t savedWritePc = 0;
+    volatile std::uint64_t savedWriteLr = 0;
+
     pasangGuardSinyal("RpClumpStreamWrite");
     if (sigsetjmp(sGuardEnv, 1) == 0)
     {
         writeRet = gFnRpClumpStreamWrite(reinterpret_cast<void*>(clumpRaw), stream);
         lepasGuardSinyal();
+        gInClumpWrite.store(false, std::memory_order_release);
     }
     else
     {
         lepasGuardSinyal();
+        gInClumpWrite.store(false, std::memory_order_release);
         writeFaulted = true;
+        savedWriteSig = sCrashSnap.valid ? sCrashSnap.sig : sGuardSigNum;
+        savedWriteSiCode = sCrashSnap.valid ? sCrashSnap.siCode : 0;
+        savedWriteFaultRaw = sCrashSnap.valid ? sCrashSnap.faultAddrRaw : sGuardFaultAddr;
+        savedWritePc = sCrashSnap.pc;
+        savedWriteLr = sCrashSnap.lr;
         logFaultZeroMalloc();
     }
-    gInClumpWrite.store(false, std::memory_order_release);
 
     {
         char amsg[200];
@@ -3117,10 +3808,19 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpRaw,
 
     if (writeFaulted)
     {
-        char tmp[160];
-        std::snprintf(tmp, sizeof(tmp), "SIG=%d saat RpClumpStreamWrite (fault=0x%llX, tertulis=%zuB, wCalls=%llu)",
-                      static_cast<int>(sGuardSigNum),
-                      static_cast<unsigned long long>(stripTbiPtr(sGuardFaultAddr)),
+        const std::uint64_t libBase = static_cast<std::uint64_t>(gLibGtasaBase.load(std::memory_order_acquire));
+        const std::uint64_t pcClean = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(savedWritePc)));
+        const std::uint64_t lrClean = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(savedWriteLr)));
+        const std::uint64_t pcOff = (libBase != 0 && pcClean >= libBase && (pcClean - libBase) < 0x4000000ULL) ? (pcClean - libBase) : 0u;
+        const std::uint64_t lrOff = (libBase != 0 && lrClean >= libBase && (lrClean - libBase) < 0x4000000ULL) ? (lrClean - libBase) : 0u;
+        char tmp[240];
+        std::snprintf(tmp, sizeof(tmp),
+                      "SIG=%d(%s) saat RpClumpStreamWrite (pc=+0x%llX lr=+0x%llX fault=0x%llX tertulis=%zuB wCalls=%llu)",
+                      static_cast<int>(savedWriteSig),
+                      namaSiCodeV8(static_cast<int>(savedWriteSig), static_cast<int>(savedWriteSiCode)),
+                      static_cast<unsigned long long>(pcOff),
+                      static_cast<unsigned long long>(lrOff),
+                      static_cast<unsigned long long>(stripTbiPtr(savedWriteFaultRaw)),
                       gMemSt.pos,
                       static_cast<unsigned long long>(gMemSt.writeCalls));
         if (outErr != nullptr) *outErr = tmp;
@@ -4220,7 +4920,7 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
     FILE* rf = std::fopen(repPath.c_str(), "w");
     if (rf != nullptr)
     {
-        std::fprintf(rf, "=== DFF UNLOCK v0.7 REPORT ===\n");
+        std::fprintf(rf, "=== DFF UNLOCK v0.8 REPORT ===\n");
         std::fprintf(rf, "Model ID     : %u (%s / %s)\n",
                      static_cast<unsigned>(info.modelId),
                      info.modelName.empty() ? "-" : info.modelName.c_str(),
@@ -4768,7 +5468,7 @@ static void buatTombolDiUI(void*)
         std::snprintf(buf, sizeof(buf), "Tombol UNLOCK siap! pos=(%d,%d) sz=%dx%d WM=%d",
                       targetX, targetY, wPx, hPx, berhasilWM ? 1 : 0);
         tulisLog(buf);
-        antreToast(false, "DffUnlock v0.7 siap!");
+        antreToast(false, "DffUnlock v0.8 siap!");
         kurasAntreanToastDiUI(env, gActivityRef);
     }
     else
@@ -5001,9 +5701,9 @@ extern "C" void OnModLoad()
     salinCStrAman(gPathLogCStr, sizeof(gPathLogCStr), gPathLog.c_str());
     salinCStrAman(gPathReconCStr, sizeof(gPathReconCStr), gPathRecon.c_str());
 
-    tulisLogRawLine("=== DFF UNLOCK v0.7 DIMUAT ===", true, true);
-    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_7_main.cpp (from v0.6, TBI-preserve fix)", false, true);
-    tulisReconRawLine("=== DFF UNLOCK v0.7 DIAGNOSTIK ===", true, true);
+    tulisLogRawLine("=== DFF UNLOCK v0.8 DIMUAT ===", true, true);
+    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_8_main.cpp (from v0.7, ucontext SIGSEGV dump + stream/native recon + SIG=0 fix)", false, true);
+    tulisReconRawLine("=== DFF UNLOCK v0.8 DIAGNOSTIK ===", true, true);
     muatConfig(gPathIni);
     cekSemuaSlotAML();
     siapkanFolderOutput();
@@ -5041,5 +5741,5 @@ extern "C" void OnModLoad()
                     : "GAGAL memasang Hook CGame::Process().",
                     false, true);
 
-    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.7 loaded.");
+    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.8 loaded.");
 }
