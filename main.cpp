@@ -34,7 +34,7 @@
 #include <ucontext.h>
 #include <vector>
 
-MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.8, Higokumaruu)
+MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.9, Higokumaruu)
 NEEDGAME(com.rockstargames.gtasa)
 
 // =======================================================
@@ -84,6 +84,7 @@ struct PengaturanDffUnlock
     bool dumpNativeDetail = true;
     bool dumpStreamStruct = true;
     bool dumpAutoTargetOp = true;
+    bool dumpV9 = true;
 };
 
 static PengaturanDffUnlock gCfg;
@@ -884,12 +885,13 @@ static void buatConfigBawaan(const std::string& pathIni)
     std::fprintf(f, "[Export]\nSumberClump=%d\nBinMeshTriList=%d\nStripJunkExt=%d\nStampRwVersion=%d\nSimpanRaw=%d\nInjectNodeName=%d\n\n",
                  gCfg.sumberClump, gCfg.binMeshTriList ? 1 : 0, gCfg.stripJunkExt ? 1 : 0,
                  gCfg.stampRwVersion ? 1 : 0, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0);
-    std::fprintf(f, "[Diag]\nPreFlightDump=%d\nSkipForAllAtomics=%d\nDryRunStream=%d\nStreamBackend=%d\nBreadcrumbFsync=%d\nMaxWriteCalls=%d\nMaxSkipCalls=%d\nDumpOpcodes=%d\nDumpAllAtomics=%d\nDumpOnly=%d\nDumpCrashDetail=%d\nDumpNativeDetail=%d\nDumpStreamStruct=%d\nDumpAutoTargetOp=%d\n",
+    std::fprintf(f, "[Diag]\nPreFlightDump=%d\nSkipForAllAtomics=%d\nDryRunStream=%d\nStreamBackend=%d\nBreadcrumbFsync=%d\nMaxWriteCalls=%d\nMaxSkipCalls=%d\nDumpOpcodes=%d\nDumpAllAtomics=%d\nDumpOnly=%d\nDumpCrashDetail=%d\nDumpNativeDetail=%d\nDumpStreamStruct=%d\nDumpAutoTargetOp=%d\nDumpV9=%d\n",
                  gCfg.preFlightDump ? 1 : 0, gCfg.skipForAllAtomics ? 1 : 0, gCfg.dryRunStream ? 1 : 0,
                  gCfg.streamBackend, gCfg.breadcrumbFsync ? 1 : 0, gCfg.maxWriteCalls, gCfg.maxSkipCalls,
                  gCfg.dumpOpcodes ? 1 : 0, gCfg.dumpAllAtomics ? 1 : 0, gCfg.dumpOnly ? 1 : 0,
                  gCfg.dumpCrashDetail ? 1 : 0, gCfg.dumpNativeDetail ? 1 : 0,
-                 gCfg.dumpStreamStruct ? 1 : 0, gCfg.dumpAutoTargetOp ? 1 : 0);
+                 gCfg.dumpStreamStruct ? 1 : 0, gCfg.dumpAutoTargetOp ? 1 : 0,
+                 gCfg.dumpV9 ? 1 : 0);
     std::fclose(f);
 }
 
@@ -909,6 +911,8 @@ static void terapkanKeyDiag(const std::string& k, const std::string& v)
     else if (k == "DumpNativeDetail") gCfg.dumpNativeDetail = (std::atoi(v.c_str()) != 0);
     else if (k == "DumpStreamStruct") gCfg.dumpStreamStruct = (std::atoi(v.c_str()) != 0);
     else if (k == "DumpAutoTargetOp") gCfg.dumpAutoTargetOp = (std::atoi(v.c_str()) != 0);
+    else if (k == "DumpV9") gCfg.dumpV9 = (std::atoi(v.c_str()) != 0);
+    
 }
 
 
@@ -1363,14 +1367,15 @@ static void muatSimbolDasarDanExport(void* handle)
     tulisLog(buf);
 
     std::snprintf(buf, sizeof(buf),
-                  "DIAG_CFG PreFlight=%d SkipForAll=%d DryRun=%d Backend=%d Fsync=%d MaxW=%d MaxSkip=%d Sumber=%d Raw=%d Inject=%d DumpOp=%d DumpAt=%d DumpOnly=%d Crash=%d Nat=%d Strm=%d AutoOp=%d",
+                  "DIAG_CFG PreFlight=%d SkipForAll=%d DryRun=%d Backend=%d Fsync=%d MaxW=%d MaxSkip=%d Sumber=%d Raw=%d Inject=%d DumpOp=%d DumpAt=%d DumpOnly=%d Crash=%d Nat=%d Strm=%d AutoOp=%d DumpV9=%d",
                   gCfg.preFlightDump ? 1 : 0, gCfg.skipForAllAtomics ? 1 : 0,
                   gCfg.dryRunStream ? 1 : 0, gCfg.streamBackend,
                   gCfg.breadcrumbFsync ? 1 : 0, gCfg.maxWriteCalls, gCfg.maxSkipCalls,
                   gCfg.sumberClump, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0,
                   gCfg.dumpOpcodes ? 1 : 0, gCfg.dumpAllAtomics ? 1 : 0, gCfg.dumpOnly ? 1 : 0,
                   gCfg.dumpCrashDetail ? 1 : 0, gCfg.dumpNativeDetail ? 1 : 0,
-                  gCfg.dumpStreamStruct ? 1 : 0, gCfg.dumpAutoTargetOp ? 1 : 0);
+                  gCfg.dumpStreamStruct ? 1 : 0, gCfg.dumpAutoTargetOp ? 1 : 0,
+                  gCfg.dumpV9 ? 1 : 0);
     tulisLogRawLine(buf, false, true);
 }
 
@@ -3423,6 +3428,741 @@ static void dumpSemuaAtomicDanGeomV6(std::uintptr_t clumpClean)
     tulisLogRawLine(sum.buf, false, true);
 }
 
+// =======================================================
+// 9C. DIAGNOSTIK v0.9 (VB/IB/ATTR/MAT/FRAME NAMES)
+// =======================================================
+struct V9AtomEntry
+{
+    std::uintptr_t at;
+    std::uintptr_t frame;
+    std::uintptr_t geom;
+    std::uint32_t gFlags;
+    std::uint32_t nTri;
+    std::uint32_t nVert;
+    std::uint32_t nMats;
+    std::uintptr_t rep;
+};
+
+static V9AtomEntry sV9Atoms[512] = {};
+static std::uintptr_t sV9QueueRaw[512] = {};
+static std::int32_t sV9Parents[512] = {};
+static std::uintptr_t sV9DumpedClumps[16] = {};
+static int sV9DumpedClumpCount = 0;
+static std::uintptr_t sV9DumpedGeoms[64] = {};
+static int sV9DumpedGeomCount = 0;
+
+static bool sudahAdaPtrV9(const std::uintptr_t* arr, int count, std::uintptr_t clean)
+{
+    for (int i = 0; i < count; ++i)
+    {
+        if (arr[i] == clean) return true;
+    }
+    return false;
+}
+
+static bool isHeapTagB4V9(std::uint64_t raw, std::uintptr_t* outClean)
+{
+    if (((raw >> 56) & 0xFFULL) != 0xB4ULL) return false;
+    const std::uintptr_t clean = stripTbiPtr(static_cast<std::uintptr_t>(raw));
+    if (clean < 0x10000000ULL || clean >= 0x8000000000ULL || (clean & 3u) != 0u) return false;
+    if (outClean != nullptr) *outClean = clean;
+    return true;
+}
+
+static void appendCleanAsciiV9(StackBuf& sb, const unsigned char* buf, std::size_t maxLen)
+{
+    for (std::size_t i = 0; i < maxLen && buf[i] != 0; ++i)
+    {
+        unsigned char c = buf[i];
+        sb.addChar((c >= 32 && c <= 126) ? static_cast<char>(c) : '.');
+    }
+}
+
+static void dumpHeapSubPtrsV9(const char* tag, std::uintptr_t baseClean, std::size_t scanLen,
+                              const std::uintptr_t* excl, int exclCount, int maxDumps)
+{
+    if (baseClean <= 0x10000ULL || gPathReconCStr[0] == '\0') return;
+    if (scanLen > 0x60u) scanLen = 0x60u;
+    unsigned char buf[0x60] = {};
+    if (!bacaMemAman(baseClean, buf, scanLen)) return;
+
+    std::uintptr_t seen[4] = {};
+    int seenCount = 0;
+    int dumped = 0;
+
+    for (std::size_t off = 0; off + 8u <= scanLen && dumped < maxDumps; off += 4u)
+    {
+        std::uint64_t raw = 0;
+        std::memcpy(&raw, buf + off, 8);
+        std::uintptr_t subClean = 0;
+        if (!isHeapTagB4V9(raw, &subClean)) continue;
+        if (subClean == baseClean) continue;
+        if (sudahAdaPtrV9(excl, exclCount, subClean)) continue;
+        if (sudahAdaPtrV9(seen, seenCount, subClean)) continue;
+
+        unsigned char probe[16] = {};
+        if (!bacaMemAman(subClean, probe, sizeof(probe))) continue;
+
+        if (seenCount < 4) seen[seenCount++] = subClean;
+        char lbl[96];
+        StackBuf sb(lbl, sizeof(lbl));
+        sb.addStr("V9_SUB_");
+        sb.addStr(tag);
+        sb.addStr("+0x");
+        sb.addHex64(static_cast<std::uint64_t>(off), false);
+        dumpHexKePathV8(gPathReconCStr, sb.buf, subClean, 0x100u);
+        ++dumped;
+    }
+}
+
+static void tulisMatSummaryV9(const char* tag, std::uintptr_t matArr, std::uint32_t nMats, bool dumpFirstTwo)
+{
+    if (matArr <= 0x10000ULL || (matArr & 7u) != 0u || nMats == 0u) return;
+    const std::uint32_t limit = (nMats > 16u) ? 16u : nMats;
+
+    char hdr[160];
+    StackBuf hsb(hdr, sizeof(hdr));
+    hsb.addStr("[V9_MATS] ");
+    hsb.addStr(tag);
+    hsb.addStr(" matArr=");
+    hsb.addHex64(matArr);
+    hsb.addStr(" nMats=");
+    hsb.addU64(nMats);
+    tulisReconRawLine(hsb.buf, false, false);
+
+    for (std::uint32_t i = 0; i < limit; ++i)
+    {
+        std::uint64_t matRaw = 0;
+        if (!bacaMemAman(matArr + static_cast<std::uintptr_t>(i) * 8u, &matRaw, 8)) break;
+        const std::uintptr_t matClean = stripTbiPtr(static_cast<std::uintptr_t>(matRaw));
+        if (matClean <= 0x10000ULL || (matClean & 7u) != 0u)
+        {
+            char line[96];
+            StackBuf sb(line, sizeof(line));
+            sb.addStr(" M[");
+            sb.addU64(i);
+            sb.addStr("] NULL/BAD=");
+            sb.addHex64(matClean);
+            tulisReconRawLine(sb.buf, false, false);
+            continue;
+        }
+
+        unsigned char mb[0x80] = {};
+        if (!bacaMemAman(matClean, mb, sizeof(mb))) continue;
+
+        std::uint64_t texRaw = 0;
+        std::uint16_t refCnt = 0;
+        std::memcpy(&texRaw, mb + 0x00, 8);
+        std::memcpy(&refCnt, mb + 0x24, 2);
+        const std::uintptr_t texClean = stripTbiPtr(static_cast<std::uintptr_t>(texRaw));
+
+        bool extNz = false;
+        for (std::size_t k = 0x28u; k < sizeof(mb); ++k)
+        {
+            if (mb[k] != 0u) { extNz = true; break; }
+        }
+
+        char line[360];
+        StackBuf sb(line, sizeof(line));
+        sb.addStr(" M[");
+        sb.addU64(i);
+        sb.addStr("] mat=");
+        sb.addHex64(matClean);
+        sb.addStr(" col=");
+        sb.addBytesHex(mb + 0x08, 4, false);
+        sb.addStr(" surf=");
+        sb.addBytesHex(mb + 0x18, 12, false);
+        sb.addStr(" ref=");
+        sb.addU64(refCnt);
+        sb.addStr(" extNZ=");
+        sb.addU64(extNz ? 1u : 0u);
+        sb.addStr(" tex=");
+        sb.addHex64(texClean);
+
+        if (texClean > 0x10000ULL && (texClean & 7u) == 0u)
+        {
+            unsigned char tb[0x60] = {};
+            if (bacaMemAman(texClean, tb, sizeof(tb)))
+            {
+                sb.addStr(" n=\"");
+                appendCleanAsciiV9(sb, tb + 0x20, 32);
+                sb.addStr("\" m=\"");
+                appendCleanAsciiV9(sb, tb + 0x40, 32);
+                sb.addChar('"');
+            }
+        }
+        tulisReconRawLine(sb.buf, false, false);
+
+        if ((dumpFirstTwo && i < 2u) || extNz)
+        {
+            char mlbl[64];
+            StackBuf msb(mlbl, sizeof(mlbl));
+            msb.addStr("V9_MAT_");
+            msb.addStr(tag);
+            msb.addChar('_');
+            msb.addU64(i);
+            dumpHexKePathV8(gPathReconCStr, msb.buf, matClean, 0x80u);
+
+            if (dumpFirstTwo && i == 1u && texClean > 0x10000ULL && (texClean & 7u) == 0u)
+            {
+                char tlbl[64];
+                StackBuf tsb(tlbl, sizeof(tlbl));
+                tsb.addStr("V9_TEX_");
+                tsb.addStr(tag);
+                tsb.addStr("_1");
+                dumpHexKePathV8(gPathReconCStr, tsb.buf, texClean, 0x80u);
+            }
+            if (extNz) dumpFirstTwo = false;
+        }
+    }
+}
+
+static void dumpOneGeomV9(const char* tag, std::uintptr_t geomClean, std::size_t vbLen, bool isPrimary)
+{
+    if (geomClean <= 0x10000ULL || (geomClean & 7u) != 0u) return;
+    if (sudahAdaPtrV9(sV9DumpedGeoms, sV9DumpedGeomCount, geomClean)) return;
+    if (sV9DumpedGeomCount < 64) sV9DumpedGeoms[sV9DumpedGeomCount++] = geomClean;
+
+    unsigned char gb[0xB0] = {};
+    if (!bacaMemAman(geomClean, gb, sizeof(gb))) return;
+
+    std::uint32_t gFlags = 0, nTri = 0, nVert = 0, nMats = 0;
+    std::uint64_t matArrRaw = 0, mrpRaw = 0, mshRaw = 0, repRaw = 0, extA0Raw = 0;
+    std::memcpy(&gFlags, gb + 0x10, 4);
+    std::memcpy(&nTri, gb + 0x18, 4);
+    std::memcpy(&nVert, gb + 0x1C, 4);
+    std::memcpy(&matArrRaw, gb + 0x28, 8);
+    std::memcpy(&nMats, gb + 0x30, 4);
+    std::memcpy(&mrpRaw, gb + 0x88, 8);
+    std::memcpy(&mshRaw, gb + 0x90, 8);
+    std::memcpy(&repRaw, gb + 0x98, 8);
+    std::memcpy(&extA0Raw, gb + 0xA0, 8);
+
+    const std::uintptr_t matArr = stripTbiPtr(static_cast<std::uintptr_t>(matArrRaw));
+    const std::uintptr_t mrp = stripTbiPtr(static_cast<std::uintptr_t>(mrpRaw));
+    const std::uintptr_t msh = stripTbiPtr(static_cast<std::uintptr_t>(mshRaw));
+    const std::uintptr_t rep = stripTbiPtr(static_cast<std::uintptr_t>(repRaw));
+    const std::uintptr_t extA0 = stripTbiPtr(static_cast<std::uintptr_t>(extA0Raw));
+
+    char hdr[320];
+    StackBuf hsb(hdr, sizeof(hdr));
+    hsb.addStr("\n[V9_GEOM_DUMP] ");
+    hsb.addStr(tag);
+    hsb.addStr(" g=");
+    hsb.addHex64(geomClean);
+    hsb.addStr(" gf=");
+    hsb.addHex64(gFlags);
+    hsb.addStr(" tri=");
+    hsb.addU64(nTri);
+    hsb.addStr(" v=");
+    hsb.addU64(nVert);
+    hsb.addStr(" mat=");
+    hsb.addU64(nMats);
+    hsb.addStr(" rep=");
+    hsb.addHex64(rep);
+    tulisReconRawLine(hsb.buf, false, true);
+
+    char lbl[96];
+    {
+        StackBuf sb(lbl, sizeof(lbl));
+        sb.addStr("V9_GEOM_");
+        sb.addStr(tag);
+        dumpHexKePathV8(gPathReconCStr, sb.buf, geomClean, 0xB0u);
+    }
+
+    if (extA0 > 0x10000ULL && (extA0 & 7u) == 0u)
+    {
+        StackBuf sb(lbl, sizeof(lbl));
+        sb.addStr("V9_EXTA0_");
+        sb.addStr(tag);
+        dumpHexKePathV8(gPathReconCStr, sb.buf, extA0, 0x80u);
+    }
+
+    std::uintptr_t vbPtr = 0, ibPtr = 0, msh10 = 0;
+    if (msh > 0x10000ULL && (msh & 7u) == 0u)
+    {
+        std::uint64_t m10Raw = 0;
+        if (bacaMemAman(msh + 0x10u, &m10Raw, 8))
+            msh10 = stripTbiPtr(static_cast<std::uintptr_t>(m10Raw));
+
+        if (!isPrimary)
+        {
+            StackBuf sb(lbl, sizeof(lbl));
+            sb.addStr("V9_MSH_");
+            sb.addStr(tag);
+            dumpHexKePathV8(gPathReconCStr, sb.buf, msh, (nMats > 4u) ? 0x100u : 0x80u);
+        }
+    }
+
+    if (mrp > 0x10000ULL && (mrp & 7u) == 0u)
+    {
+        StackBuf sb(lbl, sizeof(lbl));
+        sb.addStr("V9_MRP_");
+        sb.addStr(tag);
+        dumpHexKePathV8(gPathReconCStr, sb.buf, mrp, 0x100u);
+
+        unsigned char mb[0x40] = {};
+        if (bacaMemAman(mrp, mb, sizeof(mb)))
+        {
+            std::uint32_t mSz = 0, mCnt = 0, mStr = 0, mFlg = 0;
+            std::uint64_t vbRaw = 0, ibRaw = 0;
+            std::memcpy(&mSz, mb + 0x20, 4);
+            std::memcpy(&mCnt, mb + 0x24, 4);
+            std::memcpy(&mStr, mb + 0x28, 4);
+            std::memcpy(&mFlg, mb + 0x2C, 4);
+            std::memcpy(&vbRaw, mb + 0x30, 8);
+            std::memcpy(&ibRaw, mb + 0x38, 8);
+            vbPtr = stripTbiPtr(static_cast<std::uintptr_t>(vbRaw));
+            ibPtr = stripTbiPtr(static_cast<std::uintptr_t>(ibRaw));
+
+            char mline[240];
+            StackBuf msb(mline, sizeof(mline));
+            msb.addStr("[V9_MRP_HDR] ");
+            msb.addStr(tag);
+            msb.addStr(" sz=");
+            msb.addU64(mSz);
+            msb.addStr(" cnt=");
+            msb.addU64(mCnt);
+            msb.addStr(" str=");
+            msb.addU64(mStr);
+            msb.addStr(" flg=");
+            msb.addU64(mFlg);
+            msb.addStr(" vb=");
+            msb.addHex64(vbPtr);
+            msb.addStr(" ib=");
+            msb.addHex64(ibPtr);
+            msb.addStr(" msh10=");
+            msb.addHex64(msh10);
+            tulisReconRawLine(msb.buf, false, false);
+
+            const std::uintptr_t excl[8] = { geomClean, mrp, msh, rep, matArr, vbPtr, ibPtr, extA0 };
+
+            if (vbPtr > 0x10000ULL && (vbPtr & 3u) == 0u)
+            {
+                StackBuf vsb(lbl, sizeof(lbl));
+                vsb.addStr("V9_VB_");
+                vsb.addStr(tag);
+                dumpHexKePathV8(gPathReconCStr, vsb.buf, vbPtr, vbLen);
+
+                std::uint64_t vbFirst8 = 0;
+                if (bacaMemAman(vbPtr, &vbFirst8, 8) && isHeapTagB4V9(vbFirst8, nullptr))
+                {
+                    char stag[32];
+                    StackBuf ssb(stag, sizeof(stag));
+                    ssb.addStr("VB_");
+                    ssb.addStr(tag);
+                    dumpHeapSubPtrsV9(ssb.buf, vbPtr, 0x40u, excl, 8, 2);
+                }
+            }
+
+            if (ibPtr > 0x10000ULL && (ibPtr & 3u) == 0u)
+            {
+                StackBuf isb(lbl, sizeof(lbl));
+                isb.addStr("V9_IB_");
+                isb.addStr(tag);
+                dumpHexKePathV8(gPathReconCStr, isb.buf, ibPtr, 0x100u);
+
+                char stag[32];
+                StackBuf ssb(stag, sizeof(stag));
+                ssb.addStr("IB_");
+                ssb.addStr(tag);
+                dumpHeapSubPtrsV9(ssb.buf, ibPtr, 0x60u, excl, 8, 3);
+            }
+        }
+    }
+
+    if (msh10 > 0x10000ULL && msh10 != ibPtr && (msh10 & 3u) == 0u)
+    {
+        StackBuf sb(lbl, sizeof(lbl));
+        sb.addStr("V9_MSH10_");
+        sb.addStr(tag);
+        dumpHexKePathV8(gPathReconCStr, sb.buf, msh10, 0x100u);
+    }
+
+    tulisMatSummaryV9(tag, matArr, nMats, isPrimary);
+}
+
+static void dumpFrameNamesV9(std::uintptr_t clumpClean, int atomCount)
+{
+    std::uint64_t rootRaw64 = 0;
+    if (!bacaMemAman(clumpClean + 0x08u, &rootRaw64, 8)) return;
+    const std::uintptr_t rootRaw = static_cast<std::uintptr_t>(rootRaw64);
+    const std::uintptr_t rootClean = stripTbiPtr(rootRaw);
+    if (rootClean <= 0x10000ULL || (rootClean & 7u) != 0u) return;
+
+    unsigned char fbuf[0xC8] = {};
+    if (!bacaMemAman(rootClean, fbuf, sizeof(fbuf)) || fbuf[0] != 0u)
+    {
+        tulisReconRawLine("[V9_FRAME_NAMES] rootFrame tidak valid.", false, false);
+        return;
+    }
+    std::uint64_t rootCheck64 = 0;
+    std::memcpy(&rootCheck64, fbuf + 0xC0, 8);
+    if (stripTbiPtr(static_cast<std::uintptr_t>(rootCheck64)) != rootClean)
+    {
+        tulisReconRawLine("[V9_FRAME_NAMES] rootCheck mismatch.", false, false);
+        return;
+    }
+
+    int qCount = 0;
+    sV9QueueRaw[qCount] = rootRaw;
+    sV9Parents[qCount] = -1;
+    ++qCount;
+
+    for (int i = 0; i < qCount && qCount < 512; ++i)
+    {
+        const std::uintptr_t curClean = stripTbiPtr(sV9QueueRaw[i]);
+        unsigned char cb[0xC8] = {};
+        if (!bacaMemAman(curClean, cb, sizeof(cb)) || cb[0] != 0u) break;
+
+        std::uint64_t childRaw64 = 0, curRoot64 = 0;
+        std::memcpy(&childRaw64, cb + 0xB0, 8);
+        std::memcpy(&curRoot64, cb + 0xC0, 8);
+        if (stripTbiPtr(static_cast<std::uintptr_t>(curRoot64)) != rootClean) break;
+
+        std::uintptr_t childRaw = static_cast<std::uintptr_t>(childRaw64);
+        std::uintptr_t childClean = stripTbiPtr(childRaw);
+        int sibGuard = 0;
+        while (childClean > 0x10000ULL && (childClean & 7u) == 0u && sibGuard++ < 128 && qCount < 512)
+        {
+            unsigned char sb[0xC8] = {};
+            if (!bacaMemAman(childClean, sb, sizeof(sb)) || sb[0] != 0u) break;
+            std::uint64_t sRoot64 = 0, sNext64 = 0;
+            std::memcpy(&sRoot64, sb + 0xC0, 8);
+            std::memcpy(&sNext64, sb + 0xB8, 8);
+            if (stripTbiPtr(static_cast<std::uintptr_t>(sRoot64)) != rootClean) break;
+
+            bool dup = false;
+            for (int q = 0; q < qCount; ++q)
+            {
+                if (stripTbiPtr(sV9QueueRaw[q]) == childClean) { dup = true; break; }
+            }
+            if (dup) break;
+
+            sV9QueueRaw[qCount] = childRaw;
+            sV9Parents[qCount] = static_cast<std::int32_t>(i);
+            ++qCount;
+            childRaw = static_cast<std::uintptr_t>(sNext64);
+            childClean = stripTbiPtr(childRaw);
+        }
+    }
+
+    {
+        char hdr[160];
+        StackBuf sb(hdr, sizeof(hdr));
+        sb.addStr("\n[V9_FRAME_NAMES] clump=");
+        sb.addHex64(clumpClean);
+        sb.addStr(" root=");
+        sb.addHex64(rootClean);
+        sb.addStr(" count=");
+        sb.addI64(qCount);
+        tulisReconRawLine(sb.buf, false, true);
+    }
+
+    for (int i = 0; i < qCount; ++i)
+    {
+        const std::uintptr_t frRaw = sV9QueueRaw[i];
+        const std::uintptr_t frClean = stripTbiPtr(frRaw);
+        const char* volatile pNode = nullptr;
+        const char* volatile pAnim = nullptr;
+
+        if (gFnGetFrameNodeName != nullptr)
+        {
+            pasangGuardSinyal("V9_NodeName");
+            if (sigsetjmp(sGuardEnv, 1) == 0)
+            {
+                pNode = gFnGetFrameNodeName(reinterpret_cast<void*>(frRaw));
+                lepasGuardSinyal();
+            }
+            else
+            {
+                lepasGuardSinyal();
+                logFaultZeroMalloc();
+                pNode = nullptr;
+            }
+        }
+
+        if (gFnRpAnimFrameGetName != nullptr)
+        {
+            pasangGuardSinyal("V9_AnimName");
+            if (sigsetjmp(sGuardEnv, 1) == 0)
+            {
+                pAnim = gFnRpAnimFrameGetName(reinterpret_cast<void*>(frRaw));
+                lepasGuardSinyal();
+            }
+            else
+            {
+                lepasGuardSinyal();
+                logFaultZeroMalloc();
+                pAnim = nullptr;
+            }
+        }
+
+        std::string sNode, sAnim;
+        std::uintptr_t nodePtrClean = stripTbiPtr(reinterpret_cast<std::uintptr_t>(const_cast<char*>(pNode)));
+        std::uintptr_t animPtrClean = stripTbiPtr(reinterpret_cast<std::uintptr_t>(const_cast<char*>(pAnim)));
+        if (nodePtrClean > 0x10000ULL) bacaCStrAman(nodePtrClean, &sNode, 48);
+        if (animPtrClean > 0x10000ULL) bacaCStrAman(animPtrClean, &sAnim, 48);
+
+        char line[420];
+        StackBuf sb(line, sizeof(line));
+        sb.addStr(" F[");
+        sb.addI64(i);
+        sb.addStr("] par=");
+        sb.addI64(sV9Parents[i]);
+        sb.addStr(" fr=");
+        sb.addHex64(frClean);
+        sb.addStr(" node=\"");
+        for (std::size_t k = 0; k < sNode.size(); ++k)
+        {
+            unsigned char c = static_cast<unsigned char>(sNode[k]);
+            sb.addChar((c >= 32 && c <= 126) ? static_cast<char>(c) : '.');
+        }
+        sb.addChar('"');
+        if (nodePtrClean >= frClean && nodePtrClean < frClean + 0x400u)
+        {
+            sb.addStr("(+");
+            sb.addHex64(static_cast<std::uint64_t>(nodePtrClean - frClean));
+            sb.addChar(')');
+        }
+        if (!sAnim.empty() && sAnim != sNode)
+        {
+            sb.addStr(" anim=\"");
+            for (std::size_t k = 0; k < sAnim.size(); ++k)
+            {
+                unsigned char c = static_cast<unsigned char>(sAnim[k]);
+                sb.addChar((c >= 32 && c <= 126) ? static_cast<char>(c) : '.');
+            }
+            sb.addChar('"');
+        }
+
+        sb.addStr(" at=[");
+        int hitAt = 0;
+        for (int a = 0; a < atomCount; ++a)
+        {
+            if (sV9Atoms[a].frame == frClean)
+            {
+                if (hitAt > 0) sb.addChar(',');
+                sb.addI64(a);
+                ++hitAt;
+            }
+        }
+        if (hitAt == 0) sb.addChar('-');
+        sb.addChar(']');
+        tulisReconRawLine(sb.buf, false, false);
+    }
+
+    if (qCount > 1)
+        dumpHexKePathV8(gPathReconCStr, "V9_RwFrame[1]", sV9QueueRaw[1], 0x100u);
+    if (qCount > 2)
+        dumpHexKePathV8(gPathReconCStr, "V9_RwFrame[2]", sV9QueueRaw[2], 0x100u);
+}
+
+static void dumpNativeV9(std::uintptr_t clumpClean)
+{
+    if (clumpClean <= 0x10000ULL || gPathReconCStr[0] == '\0') return;
+    if (sudahAdaPtrV9(sV9DumpedClumps, sV9DumpedClumpCount, clumpClean))
+    {
+        tulisLogRawLine("V9_DUMP dilewati (clump sudah didump di sesi ini).", false, false);
+        return;
+    }
+    if (sV9DumpedClumpCount < 16) sV9DumpedClumps[sV9DumpedClumpCount++] = clumpClean;
+
+    const std::uintptr_t rootLink = clumpClean + 0x10u;
+    std::uint64_t curRaw = 0;
+    if (!bacaMemAman(rootLink, &curRaw, 8)) return;
+    std::uintptr_t cur = stripTbiPtr(static_cast<std::uintptr_t>(curRaw));
+
+    int count = 0;
+    std::uintptr_t visited[512] = {};
+    while (cur != 0 && cur != rootLink && count < 512)
+    {
+        if (cur <= 0x60ULL || (cur & 7u) != 0u) break;
+        if (sudahAdaPtrV9(visited, count, cur)) break;
+        visited[count] = cur;
+
+        const std::uintptr_t at = cur - 0x60u;
+        unsigned char ab[0x70] = {};
+        if (!bacaMemAman(at, ab, sizeof(ab))) break;
+
+        std::uint64_t frRaw = 0, gRaw = 0, nNextRaw = 0;
+        std::memcpy(&frRaw, ab + 0x08, 8);
+        std::memcpy(&gRaw, ab + 0x30, 8);
+        std::memcpy(&nNextRaw, ab + 0x60, 8);
+
+        V9AtomEntry& e = sV9Atoms[count];
+        e.at = at;
+        e.frame = stripTbiPtr(static_cast<std::uintptr_t>(frRaw));
+        e.geom = stripTbiPtr(static_cast<std::uintptr_t>(gRaw));
+        e.gFlags = 0;
+        e.nTri = 0;
+        e.nVert = 0;
+        e.nMats = 0;
+        e.rep = 0;
+
+        if (e.geom > 0x10000ULL && (e.geom & 7u) == 0u)
+        {
+            unsigned char gb[0xA0] = {};
+            if (bacaMemAman(e.geom, gb, sizeof(gb)))
+            {
+                std::uint64_t repRaw = 0;
+                std::memcpy(&e.gFlags, gb + 0x10, 4);
+                std::memcpy(&e.nTri, gb + 0x18, 4);
+                std::memcpy(&e.nVert, gb + 0x1C, 4);
+                std::memcpy(&e.nMats, gb + 0x30, 4);
+                std::memcpy(&repRaw, gb + 0x98, 8);
+                e.rep = stripTbiPtr(static_cast<std::uintptr_t>(repRaw));
+            }
+        }
+        ++count;
+        cur = stripTbiPtr(static_cast<std::uintptr_t>(nNextRaw));
+    }
+
+    char tblHdr[160];
+    StackBuf thsb(tblHdr, sizeof(tblHdr));
+    thsb.addStr("\n=== [V9_DIAG] clump=");
+    thsb.addHex64(clumpClean);
+    thsb.addStr(" atomics=");
+    thsb.addI64(count);
+    thsb.addStr(" ===");
+    tulisReconRawLine(thsb.buf, false, true);
+
+    tulisReconRawLine("[V9_GEOM_TABLE]", false, false);
+    for (int i = 0; i < count; ++i)
+    {
+        const V9AtomEntry& e = sV9Atoms[i];
+        std::uint32_t mSz = 0, mCnt = 0, mStr = 0, mFlg = 0;
+        std::uintptr_t mrp = 0, vbPtr = 0, ibPtr = 0, msh = 0, msh10 = 0;
+        if (e.geom > 0x10000ULL && (e.geom & 7u) == 0u)
+        {
+            std::uint64_t mrpRaw = 0, mshRaw = 0;
+            if (bacaMemAman(e.geom + 0x88u, &mrpRaw, 8))
+            {
+                mrp = stripTbiPtr(static_cast<std::uintptr_t>(mrpRaw));
+                if (mrp > 0x10000ULL && (mrp & 7u) == 0u)
+                {
+                    unsigned char mb[0x40] = {};
+                    if (bacaMemAman(mrp, mb, sizeof(mb)))
+                    {
+                        std::uint64_t vbRaw = 0, ibRaw = 0;
+                        std::memcpy(&mSz, mb + 0x20, 4);
+                        std::memcpy(&mCnt, mb + 0x24, 4);
+                        std::memcpy(&mStr, mb + 0x28, 4);
+                        std::memcpy(&mFlg, mb + 0x2C, 4);
+                        std::memcpy(&vbRaw, mb + 0x30, 8);
+                        std::memcpy(&ibRaw, mb + 0x38, 8);
+                        vbPtr = stripTbiPtr(static_cast<std::uintptr_t>(vbRaw));
+                        ibPtr = stripTbiPtr(static_cast<std::uintptr_t>(ibRaw));
+                    }
+                }
+            }
+            if (bacaMemAman(e.geom + 0x90u, &mshRaw, 8))
+            {
+                msh = stripTbiPtr(static_cast<std::uintptr_t>(mshRaw));
+                if (msh > 0x10000ULL && (msh & 7u) == 0u)
+                {
+                    std::uint64_t m10Raw = 0;
+                    if (bacaMemAman(msh + 0x10u, &m10Raw, 8))
+                        msh10 = stripTbiPtr(static_cast<std::uintptr_t>(m10Raw));
+                }
+            }
+        }
+
+        volatile std::uint32_t pipeId = 0xFFFFFFFFu;
+        if (i < 4 && gFnGetPipelineID != nullptr)
+        {
+            pasangGuardSinyal("V9_PipeId");
+            if (sigsetjmp(sGuardEnv, 1) == 0)
+            {
+                pipeId = gFnGetPipelineID(reinterpret_cast<void*>(e.at));
+                lepasGuardSinyal();
+            }
+            else
+            {
+                lepasGuardSinyal();
+                logFaultZeroMalloc();
+            }
+        }
+
+        char line[384];
+        StackBuf sb(line, sizeof(line));
+        sb.addStr(" G[");
+        sb.addI64(i);
+        sb.addStr("] gf=");
+        sb.addHex64(e.gFlags);
+        sb.addStr(" t=");
+        sb.addU64(e.nTri);
+        sb.addStr(" v=");
+        sb.addU64(e.nVert);
+        sb.addStr(" m=");
+        sb.addU64(e.nMats);
+        sb.addStr(" rep=");
+        sb.addI64(e.rep != 0 ? 1 : 0);
+        sb.addStr(" mrpSz=");
+        sb.addU64(mSz);
+        sb.addStr(" cnt=");
+        sb.addU64(mCnt);
+        sb.addStr(" str=");
+        sb.addU64(mStr);
+        sb.addStr(" flg=");
+        sb.addU64(mFlg);
+        sb.addStr(" vb=");
+        sb.addHex64(vbPtr);
+        sb.addStr(" ib=");
+        sb.addHex64(ibPtr);
+        if (msh10 != ibPtr)
+        {
+            sb.addStr(" m10=");
+            sb.addHex64(msh10);
+        }
+        if (i < 4)
+        {
+            sb.addStr(" pipe=");
+            sb.addHex64(pipeId);
+        }
+        tulisReconRawLine(sb.buf, false, false);
+    }
+
+    int idxPrimary = (count > 0) ? 0 : -1;
+    int idxRep0 = -1;
+    int idxFlag800 = -1;
+    int idxNonStrip = -1;
+
+    for (int i = 0; i < count; ++i)
+    {
+        const V9AtomEntry& e = sV9Atoms[i];
+        if (e.geom <= 0x10000ULL) continue;
+        if (idxRep0 < 0 && e.rep == 0 && i != idxPrimary)
+            idxRep0 = i;
+        if (idxFlag800 < 0 && (e.gFlags & 0x00000800u) != 0u && i != idxPrimary && i != idxRep0)
+            idxFlag800 = i;
+        if (idxNonStrip < 0 && (e.gFlags & 0x00000001u) == 0u && i != idxPrimary && i != idxRep0 && i != idxFlag800)
+            idxNonStrip = i;
+    }
+
+    if (idxPrimary >= 0) dumpOneGeomV9("PRIMARY", sV9Atoms[idxPrimary].geom, 0x180u, true);
+    if (idxRep0 >= 0) dumpOneGeomV9("REP0", sV9Atoms[idxRep0].geom, 0x100u, false);
+    if (idxFlag800 >= 0) dumpOneGeomV9("F800", sV9Atoms[idxFlag800].geom, 0x100u, false);
+    if (idxNonStrip >= 0) dumpOneGeomV9("TRILIST", sV9Atoms[idxNonStrip].geom, 0x100u, false);
+
+    dumpFrameNamesV9(clumpClean, count);
+
+    char done[160];
+    StackBuf dsb(done, sizeof(done));
+    dsb.addStr("V9_DUMP selesai clump=");
+    dsb.addHex64(clumpClean);
+    dsb.addStr(" p=");
+    dsb.addI64(idxPrimary);
+    dsb.addStr(" r0=");
+    dsb.addI64(idxRep0);
+    dsb.addStr(" f800=");
+    dsb.addI64(idxFlag800);
+    dsb.addStr(" tl=");
+    dsb.addI64(idxNonStrip);
+    tulisLogRawLine(dsb.buf, false, true);
+    tulisReconRawLine("=== [V9_END] ===\n", false, true);
+}
+               
 static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpRaw,
                                          std::uintptr_t clumpClean,
                                          const std::string& rawFilePath,
@@ -3674,7 +4414,9 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpRaw,
         dumpNativeDetailV8(clumpClean);
         if (gCfg.dumpAllAtomics)
             dumpSemuaAtomicDanGeomV6(clumpClean);
-    }
+        if (gCfg.dumpV9)
+            dumpNativeV9(clumpClean);
+    }    
 
     if (gCfg.dumpOnly)
     {
@@ -5701,9 +6443,8 @@ extern "C" void OnModLoad()
     salinCStrAman(gPathLogCStr, sizeof(gPathLogCStr), gPathLog.c_str());
     salinCStrAman(gPathReconCStr, sizeof(gPathReconCStr), gPathRecon.c_str());
 
-    tulisLogRawLine("=== DFF UNLOCK v0.8 DIMUAT ===", true, true);
-    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_8_main.cpp (from v0.7, ucontext SIGSEGV dump + stream/native recon + SIG=0 fix)", false, true);
-    tulisReconRawLine("=== DFF UNLOCK v0.8 DIAGNOSTIK ===", true, true);
+    tulisLogRawLine("=== DFF UNLOCK v0.9 DIMUAT ===", true, true);
+    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_9_main.cpp (from v0.8, VB/IB/attr/mat/frame-name recon)", false, tru        tulisReconRawLine("=== DFF UNLOCK v0.9 DIAGNOSTIK ===", true, true);
     muatConfig(gPathIni);
     cekSemuaSlotAML();
     siapkanFolderOutput();
@@ -5741,5 +6482,5 @@ extern "C" void OnModLoad()
                     : "GAGAL memasang Hook CGame::Process().",
                     false, true);
 
-    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.8 loaded.");
+    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.9 loaded.");
 }
