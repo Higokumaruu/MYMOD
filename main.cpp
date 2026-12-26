@@ -34,7 +34,7 @@
 #include <ucontext.h>
 #include <vector>
 
-MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.5, Higokumaruu)
+MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.6, Higokumaruu)
 NEEDGAME(com.rockstargames.gtasa)
 
 // =======================================================
@@ -77,6 +77,10 @@ struct PengaturanDffUnlock
     bool breadcrumbFsync = true;
     int maxWriteCalls = 200000;
     int maxSkipCalls = 50000;
+    bool dumpOpcodes = true;
+    bool dumpAllAtomics = true;
+    bool dumpOnly = false;
+    
 };
 
 static PengaturanDffUnlock gCfg;
@@ -877,9 +881,10 @@ static void buatConfigBawaan(const std::string& pathIni)
     std::fprintf(f, "[Export]\nSumberClump=%d\nBinMeshTriList=%d\nStripJunkExt=%d\nStampRwVersion=%d\nSimpanRaw=%d\nInjectNodeName=%d\n\n",
                  gCfg.sumberClump, gCfg.binMeshTriList ? 1 : 0, gCfg.stripJunkExt ? 1 : 0,
                  gCfg.stampRwVersion ? 1 : 0, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0);
-    std::fprintf(f, "[Diag]\nPreFlightDump=%d\nSkipForAllAtomics=%d\nDryRunStream=%d\nStreamBackend=%d\nBreadcrumbFsync=%d\nMaxWriteCalls=%d\nMaxSkipCalls=%d\n",
+        std::fprintf(f, "[Diag]\nPreFlightDump=%d\nSkipForAllAtomics=%d\nDryRunStream=%d\nStreamBackend=%d\nBreadcrumbFsync=%d\nMaxWriteCalls=%d\nMaxSkipCalls=%d\nDumpOpcodes=%d\nDumpAllAtomics=%d\nDumpOnly=%d\n",
                  gCfg.preFlightDump ? 1 : 0, gCfg.skipForAllAtomics ? 1 : 0, gCfg.dryRunStream ? 1 : 0,
-                 gCfg.streamBackend, gCfg.breadcrumbFsync ? 1 : 0, gCfg.maxWriteCalls, gCfg.maxSkipCalls);
+                 gCfg.streamBackend, gCfg.breadcrumbFsync ? 1 : 0, gCfg.maxWriteCalls, gCfg.maxSkipCalls,
+                 gCfg.dumpOpcodes ? 1 : 0, gCfg.dumpAllAtomics ? 1 : 0, gCfg.dumpOnly ? 1 : 0);
     std::fclose(f);
 }
 
@@ -892,6 +897,10 @@ static void terapkanKeyDiag(const std::string& k, const std::string& v)
     else if (k == "BreadcrumbFsync") gCfg.breadcrumbFsync = (std::atoi(v.c_str()) != 0);
     else if (k == "MaxWriteCalls") gCfg.maxWriteCalls = batasiInt(std::atoi(v.c_str()), 1000, 5000000);
     else if (k == "MaxSkipCalls") gCfg.maxSkipCalls = batasiInt(std::atoi(v.c_str()), 1000, 1000000);
+    else if (k == "DumpOpcodes") gCfg.dumpOpcodes = (std::atoi(v.c_str()) != 0);
+    else if (k == "DumpAllAtomics") gCfg.dumpAllAtomics = (std::atoi(v.c_str()) != 0);
+    else if (k == "DumpOnly") gCfg.dumpOnly = (std::atoi(v.c_str()) != 0);
+    
 }
 
 static void muatConfig(const std::string& pathIni)
@@ -1344,12 +1353,13 @@ static void muatSimbolDasarDanExport(void* handle)
                   gFnGetPipelineID != nullptr);
     tulisLog(buf);
 
-    std::snprintf(buf, sizeof(buf),
-                  "DIAG_CFG PreFlight=%d SkipForAll=%d DryRun=%d Backend=%d Fsync=%d MaxW=%d MaxSkip=%d Sumber=%d Raw=%d Inject=%d",
+        std::snprintf(buf, sizeof(buf),
+                  "DIAG_CFG PreFlight=%d SkipForAll=%d DryRun=%d Backend=%d Fsync=%d MaxW=%d MaxSkip=%d Sumber=%d Raw=%d Inject=%d DumpOp=%d DumpAt=%d DumpOnly=%d",
                   gCfg.preFlightDump ? 1 : 0, gCfg.skipForAllAtomics ? 1 : 0,
                   gCfg.dryRunStream ? 1 : 0, gCfg.streamBackend,
                   gCfg.breadcrumbFsync ? 1 : 0, gCfg.maxWriteCalls, gCfg.maxSkipCalls,
-                  gCfg.sumberClump, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0);
+                  gCfg.sumberClump, gCfg.simpanRaw ? 1 : 0, gCfg.injectNodeName ? 1 : 0,
+                  gCfg.dumpOpcodes ? 1 : 0, gCfg.dumpAllAtomics ? 1 : 0, gCfg.dumpOnly ? 1 : 0);
     tulisLogRawLine(buf, false, true);
 }
 
@@ -2296,56 +2306,120 @@ static void sigusr2WatchdogHandler(int sig, siginfo_t* info, void* uctx)
         const std::uint64_t lr = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(uc->uc_mcontext.regs[30])));
         const std::uint64_t fp = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(uc->uc_mcontext.regs[29])));
         const std::uint64_t sp = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(uc->uc_mcontext.sp)));
-
-        char out[1024];
-        StackBuf sb(out, sizeof(out));
-        sb.addTimestampPrefix();
-        sb.addStr("[WATCHDOG] seq=");
-        sb.addU64(gClumpWriteSeq.load(std::memory_order_relaxed));
-        sb.addStr(" PC=");
-        sb.addHex64(pc);
-        if (libBase != 0 && pc >= libBase) { sb.addStr(" (+"); sb.addHex64(pc - libBase); sb.addChar(')'); }
-        sb.addStr(" LR=");
-        sb.addHex64(lr);
-        if (libBase != 0 && lr >= libBase) { sb.addStr(" (+"); sb.addHex64(lr - libBase); sb.addChar(')'); }
-        sb.addStr(" SP=");
-        sb.addHex64(sp);
-
-        sb.addStr("\n[WATCHDOG] ");
-        for (int r = 0; r < 8; ++r)
-        {
-            sb.addChar('x');
-            sb.addChar(static_cast<char>('0' + r));
-            sb.addChar('=');
-            sb.addHex64(static_cast<std::uint64_t>(uc->uc_mcontext.regs[r]));
-            sb.addChar(' ');
-        }
-
-        sb.addStr("\n[WATCHDOG_BT]");
-        std::uint64_t curFp = fp;
-        for (int i = 0; i < 6; ++i)
-        {
-            if (curFp <= 0x10000ULL || (curFp & 7u) != 0) break;
-            std::uint64_t framePair[2] = {};
-            if (!bacaMemAman(static_cast<std::uintptr_t>(curFp), framePair, sizeof(framePair)))
-            {
-                sb.addStr(" <FP_READ_FAIL>");
-                break;
-            }
-            const std::uint64_t nextFp = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(framePair[0])));
-            const std::uint64_t retAddr = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(framePair[1])));
-            sb.addChar(' ');
-            sb.addHex64(retAddr);
-            if (libBase != 0 && retAddr >= libBase) { sb.addStr("(+"); sb.addHex64(retAddr - libBase); sb.addChar(')'); }
-            if (nextFp <= curFp || (nextFp - curFp) > 0x100000ULL) break;
-            curFp = nextFp;
-        }
-        sb.addChar('\n');
+        const std::uint64_t pstate = static_cast<std::uint64_t>(uc->uc_mcontext.pstate);
 
         int fd = bukaFdLogAmanV4();
         if (fd >= 0)
         {
-            (void)tulisAllFd(fd, sb.buf, sb.len);
+            char out[512];
+            auto addLibOffIfInRange = [&](StackBuf& b, std::uint64_t val) {
+                if (libBase != 0 && val >= libBase && (val - libBase) < 0x2000000ULL)
+                {
+                    b.addStr("(+");
+                    b.addHex64(val - libBase);
+                    b.addChar(')');
+                }
+            };
+
+            {
+                StackBuf sb(out, sizeof(out));
+                sb.addTimestampPrefix();
+                sb.addStr("[WATCHDOG] seq=");
+                sb.addU64(gClumpWriteSeq.load(std::memory_order_relaxed));
+                sb.addStr(" PC=");
+                sb.addHex64(pc);
+                addLibOffIfInRange(sb, pc);
+                sb.addStr(" LR=");
+                sb.addHex64(lr);
+                addLibOffIfInRange(sb, lr);
+                sb.addStr(" FP=");
+                sb.addHex64(fp);
+                sb.addStr(" SP=");
+                sb.addHex64(sp);
+                sb.addStr(" PSTATE=");
+                sb.addHex64(pstate);
+                sb.addChar('\n');
+                (void)tulisAllFd(fd, sb.buf, sb.len);
+            }
+
+            // Dump seluruh register x0..x28 (4 register per baris)
+            for (int baseR = 0; baseR < 29; baseR += 4)
+            {
+                StackBuf sb(out, sizeof(out));
+                sb.addStr("[WD_REG] ");
+                for (int r = baseR; r < baseR + 4 && r < 29; ++r)
+                {
+                    const std::uint64_t val = static_cast<std::uint64_t>(uc->uc_mcontext.regs[r]);
+                    sb.addChar('x');
+                    sb.addU64(static_cast<std::uint64_t>(r));
+                    sb.addChar('=');
+                    sb.addHex64(val);
+                    if (r >= 8) addLibOffIfInRange(sb, val);
+                    sb.addChar(' ');
+                }
+                sb.addChar('\n');
+                (void)tulisAllFd(fd, sb.buf, sb.len);
+            }
+
+            // Helper dump memori aman dari register (x0, SP, sekitar PC)
+            auto dumpMemWd = [&](const char* tag, std::uint64_t addr, std::size_t len) {
+                std::uintptr_t clean = stripTbiPtr(static_cast<std::uintptr_t>(addr));
+                if (clean <= 0x10000ULL) return;
+                unsigned char tmp[16] = {};
+                for (std::size_t off = 0; off < len; off += 16)
+                {
+                    std::size_t chunk = (len - off < 16) ? (len - off) : 16;
+                    if (!bacaMemAman(clean + off, tmp, chunk))
+                    {
+                        StackBuf sb(out, sizeof(out));
+                        sb.addStr(tag);
+                        sb.addStr(" +");
+                        addHexOffsetV4(sb, off);
+                        sb.addStr(": <READ_FAIL>\n");
+                        (void)tulisAllFd(fd, sb.buf, sb.len);
+                        break;
+                    }
+                    StackBuf sb(out, sizeof(out));
+                    sb.addStr(tag);
+                    sb.addStr(" @");
+                    sb.addHex64(clean + off);
+                    sb.addStr(": ");
+                    sb.addBytesHex(tmp, chunk, true);
+                    sb.addChar('\n');
+                    (void)tulisAllFd(fd, sb.buf, sb.len);
+                }
+            };
+
+            if (pc > 0x10010ULL)
+                dumpMemWd("[WD_INS]", pc - 0x10ULL, 0x30u);
+            dumpMemWd("[WD_X0 ]", static_cast<std::uint64_t>(uc->uc_mcontext.regs[0]), 0x40u);
+            dumpMemWd("[WD_SP ]", sp, 0x60u);
+
+            {
+                StackBuf sb(out, sizeof(out));
+                sb.addStr("[WATCHDOG_BT]");
+                std::uint64_t curFp = fp;
+                for (int i = 0; i < 8; ++i)
+                {
+                    if (curFp <= 0x10000ULL || (curFp & 7u) != 0) break;
+                    std::uint64_t framePair[2] = {};
+                    if (!bacaMemAman(static_cast<std::uintptr_t>(curFp), framePair, sizeof(framePair)))
+                    {
+                        sb.addStr(" <FP_READ_FAIL>");
+                        break;
+                    }
+                    const std::uint64_t nextFp = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(framePair[0])));
+                    const std::uint64_t retAddr = static_cast<std::uint64_t>(stripTbiPtr(static_cast<std::uintptr_t>(framePair[1])));
+                    sb.addChar(' ');
+                    sb.addHex64(retAddr);
+                    addLibOffIfInRange(sb, retAddr);
+                    if (nextFp <= curFp || (nextFp - curFp) > 0x100000ULL) break;
+                    curFp = nextFp;
+                }
+                sb.addChar('\n');
+                (void)tulisAllFd(fd, sb.buf, sb.len);
+            }
+
             (void)fsync(fd);
             close(fd);
         }
@@ -2504,10 +2578,158 @@ static void dumpNativeGeomV4(std::uintptr_t clumpAddr)
         tulisLogRawLine(sb.buf, false, true);
     }
 
-    dumpSatuPtrGeomV4(geomAddr, 0x28u, "RpGeometry.pResEntry(+0x28)");
+    dumpSatuPtrGeomV4(geomAddr, 0x28u, "RpGeometry.matList.materials(+0x28)");
     dumpSatuPtrGeomV4(geomAddr, 0x88u, "RpGeometry.mesh(+0x88)");
     dumpSatuPtrGeomV4(geomAddr, 0x90u, "RpGeometry.repEntry(+0x90)");
     dumpSatuPtrGeomV4(geomAddr, 0x98u, "RpGeometry.morph(+0x98)");
+}
+static void dumpOpcodesV6()
+{
+    const std::uintptr_t libBase = gLibGtasaBase.load(std::memory_order_acquire);
+    const std::uintptr_t cw = stripTbiPtr(reinterpret_cast<std::uintptr_t>(gFnRpClumpStreamWrite));
+    if (libBase == 0 || cw != libBase + 0x2BB23Cu)
+    {
+        tulisLogRawLine("DUMP_OPCODES DILEWATI: offset RpClumpStreamWrite != +0x2BB23C", false, true);
+        return;
+    }
+    dumpHexAmanV4("OPCODE func_2BADA4", libBase + 0x2BADA4u, 0x1B8u);
+    dumpHexAmanV4("OPCODE func_2BAF5C", libBase + 0x2BAF5Cu, 0x120u);
+    dumpHexAmanV4("OPCODE RpClumpStreamWrite+0x180", libBase + 0x2BB3BCu, 0x100u);
+}
+
+static void dumpSemuaAtomicDanGeomV6(std::uintptr_t clumpClean)
+{
+    if (clumpClean <= 0x10000ULL || gPathReconCStr[0] == '\0') return;
+    int fd = open(gPathReconCStr, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0664);
+    if (fd < 0) return;
+
+    const std::uintptr_t rootLink = clumpClean + 0x10u;
+    std::uintptr_t cur = 0;
+    char line[384];
+    {
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("\n[ALL_ATOMICS] clump=");
+        sb.addHex64(clumpClean);
+        sb.addStr(" rootLink=");
+        sb.addHex64(rootLink);
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+    }
+
+    if (!bacaMemAman(rootLink, &cur, sizeof(cur)))
+    {
+        close(fd);
+        return;
+    }
+    cur = stripTbiPtr(cur);
+
+    std::uintptr_t visited[512] = {};
+    std::uintptr_t uniqGeoms[512] = {};
+    int count = 0, uniqGeomCount = 0;
+    int badOwner = 0, nullGeom = 0, nativeGeom = 0;
+    std::uint32_t maxRef = 0, maxMorph = 0;
+    bool hitCycle = false;
+
+    while (cur != 0 && cur != rootLink && count < 512)
+    {
+        if (cur <= 0x60ULL || (cur & 7u) != 0) break;
+        for (int i = 0; i < count; ++i)
+            if (visited[i] == cur) { hitCycle = true; break; }
+        if (hitCycle) break;
+        visited[count] = cur;
+
+        const std::uintptr_t at = cur - 0x60u;
+        unsigned char ab[0x78] = {};
+        if (!bacaMemAman(at, ab, sizeof(ab)))
+        {
+            StackBuf sb(line, sizeof(line));
+            sb.addStr("  A["); sb.addI64(count); sb.addStr("] READ_FAIL\n");
+            (void)tulisAllFd(fd, sb.buf, sb.len);
+            break;
+        }
+
+        std::uintptr_t frame = 0, geom = 0, owner = 0, nNext = 0, nPrev = 0;
+        std::memcpy(&frame, ab + 0x08, 8); frame = stripTbiPtr(frame);
+        std::memcpy(&geom, ab + 0x30, 8); geom = stripTbiPtr(geom);
+        std::memcpy(&owner, ab + 0x58, 8); owner = stripTbiPtr(owner);
+        std::memcpy(&nNext, ab + 0x60, 8); nNext = stripTbiPtr(nNext);
+        std::memcpy(&nPrev, ab + 0x68, 8); nPrev = stripTbiPtr(nPrev);
+        if (owner != clumpClean) ++badOwner;
+
+        StackBuf sb(line, sizeof(line));
+        sb.addStr("  A["); sb.addI64(count); sb.addStr("] at="); sb.addHex64(at);
+        sb.addStr(" t="); sb.addHexByte(ab[0]); sb.addStr(" fl="); sb.addHexByte(ab[2]);
+        sb.addStr(" fr="); sb.addHex64(frame);
+        sb.addStr(" g="); sb.addHex64(geom);
+        if (owner != clumpClean) { sb.addStr(" OWN_BAD="); sb.addHex64(owner); }
+
+        if (geom <= 0x10000ULL || (geom & 7u) != 0)
+        {
+            ++nullGeom;
+            sb.addStr(" (BAD_GEOM)");
+        }
+        else
+        {
+            bool seenG = false;
+            for (int g = 0; g < uniqGeomCount; ++g)
+                if (uniqGeoms[g] == geom) { seenG = true; break; }
+            if (!seenG && uniqGeomCount < 512)
+                uniqGeoms[uniqGeomCount++] = geom;
+
+            unsigned char gb[0xA0] = {};
+            if (bacaMemAman(geom, gb, sizeof(gb)))
+            {
+                std::uint32_t gFlags = 0, nTri = 0, nVert = 0, nMorph = 0, nMats = 0;
+                std::uint16_t refCnt = 0;
+                std::uintptr_t mesh = 0, rep = 0;
+                std::memcpy(&gFlags, gb + 0x10, 4);
+                std::memcpy(&refCnt, gb + 0x16, 2);
+                std::memcpy(&nTri, gb + 0x18, 4);
+                std::memcpy(&nVert, gb + 0x1C, 4);
+                std::memcpy(&nMorph, gb + 0x20, 4);
+                std::memcpy(&nMats, gb + 0x30, 4);
+                std::memcpy(&mesh, gb + 0x88, 8); mesh = stripTbiPtr(mesh);
+                std::memcpy(&rep, gb + 0x90, 8); rep = stripTbiPtr(rep);
+
+                if (!seenG && (gFlags & 0x01000000u) != 0) ++nativeGeom;
+                if (refCnt > maxRef) maxRef = refCnt;
+                if (nMorph > maxMorph) maxMorph = nMorph;
+
+                sb.addStr(" gf="); sb.addHex64(gFlags);
+                sb.addStr(" ref="); sb.addU64(refCnt);
+                sb.addStr(" tri="); sb.addU64(nTri);
+                sb.addStr(" v="); sb.addU64(nVert);
+                sb.addStr(" m="); sb.addU64(nMorph);
+                sb.addStr(" mat="); sb.addU64(nMats);
+                sb.addStr(" msh="); sb.addHex64(mesh);
+                sb.addStr(" rep="); sb.addHex64(rep);
+            }
+            else
+            {
+                sb.addStr(" (GEOM_READ_FAIL)");
+            }
+        }
+        sb.addChar('\n');
+        (void)tulisAllFd(fd, sb.buf, sb.len);
+
+        ++count;
+        cur = nNext;
+    }
+
+    StackBuf sum(line, sizeof(line));
+    sum.addStr("ALL_ATOMICS total="); sum.addI64(count);
+    sum.addStr(" uniqGeom="); sum.addI64(uniqGeomCount);
+    sum.addStr(" nativeGeom="); sum.addI64(nativeGeom);
+    sum.addStr(" badOwner="); sum.addI64(badOwner);
+    sum.addStr(" nullGeom="); sum.addI64(nullGeom);
+    sum.addStr(" maxRef="); sum.addU64(maxRef);
+    sum.addStr(" maxMorph="); sum.addU64(maxMorph);
+    sum.addStr(" cycle="); sum.addI64(hitCycle ? 1 : 0);
+    sum.addChar('\n');
+    (void)tulisAllFd(fd, sum.buf, sum.len);
+    if (gCfg.breadcrumbFsync) (void)fsync(fd);
+    close(fd);
+    tulisLogRawLine(sum.buf, false, true);
 }
 
 static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
@@ -2747,12 +2969,26 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
         if (outDryRunOk != nullptr) *outDryRunOk = true;
         return true;
     }
-    // Pre-flight dump v0.5 (sebelum watchdog diaktifkan agar I/O tidak memakan batas 1500 ms)
+    // Pre-flight dump v0.6 (sebelum watchdog diaktifkan agar I/O tidak memakan batas 1500 ms)
     if (gCfg.preFlightDump)
     {
-        if (gFnRpClumpStreamWrite != nullptr)
+        if (gCfg.dumpOpcodes)
+            dumpOpcodesV6();
+        else if (gFnRpClumpStreamWrite != nullptr)
             dumpHexAmanV4("OPCODE RpClumpStreamWrite", reinterpret_cast<std::uintptr_t>(gFnRpClumpStreamWrite), 0x180);
         dumpNativeGeomV4(clumpClean);
+        if (gCfg.dumpAllAtomics)
+            dumpSemuaAtomicDanGeomV6(clumpClean);
+    }
+
+    if (gCfg.dumpOnly)
+    {
+        tulisLogRawLine("DUMP_ONLY=1: melewati pemanggilan RpClumpStreamWrite.", false, true);
+        if (ownedByRw && gFnRwStreamClose != nullptr)
+            (void)gFnRwStreamClose(stream, nullptr);
+        if (mapped != nullptr) munmap(mapped, kMaxRawBytes);
+        if (outErr != nullptr) *outErr = "DumpOnly=1 (diagnostik selesai tanpa freeze).";
+        return false;
     }
 
     // Pemanggilan sebenarnya: RpClumpStreamWrite
@@ -4728,9 +4964,9 @@ extern "C" void OnModLoad()
     salinCStrAman(gPathLogCStr, sizeof(gPathLogCStr), gPathLog.c_str());
     salinCStrAman(gPathReconCStr, sizeof(gPathReconCStr), gPathRecon.c_str());
 
-    tulisLogRawLine("=== DFF UNLOCK v0.5 DIMUAT ===", true, true);
-    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_5_main.cpp (from v0.4)", false, true);
-    tulisReconRawLine("=== DFF UNLOCK v0.5 DIAGNOSTIK ===", true, true);
+    tulisLogRawLine("=== DFF UNLOCK v0.6 DIMUAT ===", true, true);
+    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_6_main.cpp (from v0.5)", false, true);
+    tulisReconRawLine("=== DFF UNLOCK v0.6 DIAGNOSTIK ===", true, true);
     muatConfig(gPathIni);
     cekSemuaSlotAML();
     siapkanFolderOutput();
