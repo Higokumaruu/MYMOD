@@ -6444,7 +6444,8 @@ extern "C" void OnModLoad()
     salinCStrAman(gPathReconCStr, sizeof(gPathReconCStr), gPathRecon.c_str());
 
     tulisLogRawLine("=== DFF UNLOCK v0.9 DIMUAT ===", true, true);
-    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_9_main.cpp (from v0.8, VB/IB/attr/mat/frame-name recon)", false, tru        tulisReconRawLine("=== DFF UNLOCK v0.9 DIAGNOSTIK ===", true, true);
+    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_9_main.cpp (from v0.8, VB/IB/attr/mat/frame-name recon)", false, true);
+    tulisReconRawLine("=== DFF UNLOCK v0.9 DIAGNOSTIK ===", true, true);
     muatConfig(gPathIni);
     cekSemuaSlotAML();
     siapkanFolderOutput();
