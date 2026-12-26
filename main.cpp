@@ -34,7 +34,7 @@
 #include <ucontext.h>
 #include <vector>
 
-MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.4, Higokumaruu)
+MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.5, Higokumaruu)
 NEEDGAME(com.rockstargames.gtasa)
 
 // =======================================================
@@ -69,7 +69,7 @@ struct PengaturanDffUnlock
     bool simpanRaw = false;
     bool injectNodeName = false;
 
-    // [Diag] v0.4
+    // [Diag] v0.5
     bool preFlightDump = true;
     bool skipForAllAtomics = true;
     bool dryRunStream = false;
@@ -1635,7 +1635,7 @@ static InfoTargetVeh kumpulkanInfoTarget(void* ent)
 }
 
 // =======================================================
-// 9. SIGNAL-SAFE & ISOLASI STREAM (v0.4)
+// 9. SIGNAL-SAFE & ISOLASI STREAM (v0.5)
 // =======================================================
 struct MemStreamState
 {
@@ -2247,7 +2247,7 @@ static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
 }
 
 // =======================================================
-// 9B. WATCHDOG SIGUSR2 & DUMPER DIAGNOSTIK v0.4 (ASYNC-SIGNAL-SAFE)
+// 9B. WATCHDOG SIGUSR2 & DUMPER DIAGNOSTIK v0.5 (ASYNC-SIGNAL-SAFE)
 // =======================================================
 static std::atomic<bool> gInClumpWrite{false};
 static std::atomic<bool> gWatchdogSigInstalled{false};
@@ -2664,7 +2664,7 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
     {
         if (mapped != nullptr) munmap(mapped, kMaxRawBytes);
         if (outErr != nullptr)
-            *outErr = openFaulted ? "SIGSEGV/SIGBUS saat STREAM_OPEN." : "STREAM_OPEN mengembalikan NULL.";
+            *outErr = openFaulted ? "SIGSEGV/SIGBUS saat STREAM_OPEN (v0.5)." : "STREAM_OPEN mengembalikan NULL (v0.5).";
         return false;
     }
 
@@ -2747,7 +2747,7 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
         if (outDryRunOk != nullptr) *outDryRunOk = true;
         return true;
     }
-    // Pre-flight dump v0.4 (sebelum watchdog diaktifkan agar I/O tidak memakan batas 1500 ms)
+    // Pre-flight dump v0.5 (sebelum watchdog diaktifkan agar I/O tidak memakan batas 1500 ms)
     if (gCfg.preFlightDump)
     {
         if (gFnRpClumpStreamWrite != nullptr)
@@ -3949,7 +3949,7 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
     FILE* rf = std::fopen(repPath.c_str(), "w");
     if (rf != nullptr)
     {
-        std::fprintf(rf, "=== DFF UNLOCK v0.4 REPORT ===\n");
+        std::fprintf(rf, "=== DFF UNLOCK v0.5 REPORT ===\n");
         std::fprintf(rf, "Model ID     : %u (%s / %s)\n",
                      static_cast<unsigned>(info.modelId),
                      info.modelName.empty() ? "-" : info.modelName.c_str(),
@@ -4495,7 +4495,7 @@ static void buatTombolDiUI(void*)
         std::snprintf(buf, sizeof(buf), "Tombol UNLOCK siap! pos=(%d,%d) sz=%dx%d WM=%d",
                       targetX, targetY, wPx, hPx, berhasilWM ? 1 : 0);
         tulisLog(buf);
-        antreToast(false, "DffUnlock v0.4 siap!");
+        antreToast(false, "DffUnlock v0.5 siap!");
         kurasAntreanToastDiUI(env, gActivityRef);
     }
     else
@@ -4728,8 +4728,9 @@ extern "C" void OnModLoad()
     salinCStrAman(gPathLogCStr, sizeof(gPathLogCStr), gPathLog.c_str());
     salinCStrAman(gPathReconCStr, sizeof(gPathReconCStr), gPathRecon.c_str());
 
-    tulisLogRawLine("=== DFF UNLOCK v0.4 DIMUAT ===", true, true);
-    tulisReconRawLine("=== DFF UNLOCK v0.4 DIAGNOSTIK ===", true, true);
+    tulisLogRawLine("=== DFF UNLOCK v0.5 DIMUAT ===", true, true);
+    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_5_main.cpp (from v0.4)", false, true);
+    tulisReconRawLine("=== DFF UNLOCK v0.5 DIAGNOSTIK ===", true, true);
     muatConfig(gPathIni);
     cekSemuaSlotAML();
     siapkanFolderOutput();
@@ -4767,5 +4768,5 @@ extern "C" void OnModLoad()
                     : "GAGAL memasang Hook CGame::Process().",
                     false, true);
 
-    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.4 loaded.");
+    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.5 loaded.");
 }
