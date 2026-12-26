@@ -34,7 +34,7 @@
 #include <ucontext.h>
 #include <vector>
 
-MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.6, Higokumaruu)
+MYMOD(net.higokumaruu.dffunlock, DFF Unlock, 0.7, Higokumaruu)
 NEEDGAME(com.rockstargames.gtasa)
 
 // =======================================================
@@ -69,7 +69,7 @@ struct PengaturanDffUnlock
     bool simpanRaw = false;
     bool injectNodeName = false;
 
-    // [Diag] v0.5
+    // [Diag] v0.7
     bool preFlightDump = true;
     bool skipForAllAtomics = true;
     bool dryRunStream = false;
@@ -1500,10 +1500,12 @@ struct InfoTargetVeh
 
 static bool cekClumpValid(std::uintptr_t clumpRaw, std::uintptr_t* outClean,
                           std::uintptr_t* outRootFrame, bool* outHasAtomics,
-                          unsigned char* outHdr32, std::uintptr_t* outAtomNext, std::uintptr_t* outAtomPrev)
+                          unsigned char* outHdr32, std::uintptr_t* outAtomNext, std::uintptr_t* outAtomPrev,
+                          std::uintptr_t* outRootFrameRaw = nullptr)
 {
     if (outClean != nullptr) *outClean = 0;
     if (outRootFrame != nullptr) *outRootFrame = 0;
+    if (outRootFrameRaw != nullptr) *outRootFrameRaw = 0;
     if (outHasAtomics != nullptr) *outHasAtomics = false;
     if (outAtomNext != nullptr) *outAtomNext = 0;
     if (outAtomPrev != nullptr) *outAtomPrev = 0;
@@ -1516,16 +1518,17 @@ static bool cekClumpValid(std::uintptr_t clumpRaw, std::uintptr_t* outClean,
     if (!bacaMemAman(clean, hdr, sizeof(hdr))) return false;
     if (outHdr32 != nullptr) std::memcpy(outHdr32, hdr, 0x20);
 
-    std::uintptr_t parent = 0, atomNext = 0, atomPrev = 0;
-    std::memcpy(&parent, hdr + 0x08, sizeof(parent));
+    std::uintptr_t parentRaw = 0, atomNext = 0, atomPrev = 0;
+    std::memcpy(&parentRaw, hdr + 0x08, sizeof(parentRaw));
     std::memcpy(&atomNext, hdr + 0x10, sizeof(atomNext));
     std::memcpy(&atomPrev, hdr + 0x18, sizeof(atomPrev));
-    parent = stripTbiPtr(parent);
+    std::uintptr_t parent = stripTbiPtr(parentRaw);
     atomNext = stripTbiPtr(atomNext);
     atomPrev = stripTbiPtr(atomPrev);
 
     if (outClean != nullptr) *outClean = clean;
     if (outRootFrame != nullptr) *outRootFrame = parent;
+    if (outRootFrameRaw != nullptr) *outRootFrameRaw = parentRaw;
     if (outAtomNext != nullptr) *outAtomNext = atomNext;
     if (outAtomPrev != nullptr) *outAtomPrev = atomPrev;
 
@@ -1550,17 +1553,16 @@ static bool validasiKandidatModelInfo(std::uint16_t id, std::uintptr_t colAddr, 
     unsigned char mb[0x70] = {};
     if (!bacaMemAman(mi, mb, sizeof(mb))) return false;
 
-    std::uintptr_t vt = 0, miCol = 0, miRw = 0;
+    std::uintptr_t vt = 0, miCol = 0, miRwRaw = 0;
     std::memcpy(&vt, mb + 0x00, 8);
     std::memcpy(&miCol, mb + 0x30, 8);
-    std::memcpy(&miRw, mb + 0x40, 8);
+    std::memcpy(&miRwRaw, mb + 0x40, 8);
     vt = stripTbiPtr(vt);
     miCol = stripTbiPtr(miCol);
-    miRw = stripTbiPtr(miRw);
     if (vt <= 0x10000ULL) return false;
 
     bool colCocok = (colAddr != 0 && miCol == colAddr);
-    bool rwValid = cekClumpValid(miRw, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    bool rwValid = cekClumpValid(miRwRaw, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     if (!colCocok && !rwValid) return false;
 
     std::string mname;
@@ -1583,7 +1585,7 @@ static bool validasiKandidatModelInfo(std::uint16_t id, std::uintptr_t colAddr, 
     if (outMi != nullptr) *outMi = mi;
     if (outModelName != nullptr) *outModelName = mname;
     if (outGameName != nullptr) *outGameName = gname;
-    if (outTplClump != nullptr) *outTplClump = miRw;
+    if (outTplClump != nullptr) *outTplClump = miRwRaw;
     if (outTxd != nullptr) *outTxd = txdIdx;
     return true;
 }
@@ -1599,7 +1601,7 @@ static InfoTargetVeh kumpulkanInfoTarget(void* ent)
 
     std::uintptr_t rwRaw = 0;
     if (bacaMemAman(info.entAddr + 0x20, &rwRaw, sizeof(rwRaw)))
-        info.instanceClump = stripTbiPtr(rwRaw);
+        info.instanceClump = rwRaw; // pertahankan tag TBI asli ARM64 (0xB4...)
 
     std::uint16_t idDirect = 0;
     bool ketemu = false;
@@ -1645,7 +1647,7 @@ static InfoTargetVeh kumpulkanInfoTarget(void* ent)
 }
 
 // =======================================================
-// 9. SIGNAL-SAFE & ISOLASI STREAM (v0.5)
+// 9. SIGNAL-SAFE & ISOLASI STREAM (v0.7 — ARM64 TBI tag-preserving)
 // =======================================================
 struct MemStreamState
 {
@@ -2095,7 +2097,7 @@ struct AtomicCbState
     int count = 0;
     int hitCycle = 0;
     int hitLimit = 0;
-    void* visited[512] = {};
+    std::uintptr_t visited[512] = {};
 };
 
 static AtomicCbState gAtomicCbState{};
@@ -2105,9 +2107,10 @@ static void* cbHitungAtomic(void* atomic, void* data)
     AtomicCbState* st = static_cast<AtomicCbState*>(data);
     if (st == nullptr || atomic == nullptr) return nullptr;
 
+    const std::uintptr_t cleanAt = stripTbiPtr(reinterpret_cast<std::uintptr_t>(atomic));
     for (int i = 0; i < st->count; ++i)
     {
-        if (st->visited[i] == atomic)
+        if (st->visited[i] == cleanAt)
         {
             st->hitCycle = 1;
             return nullptr; // hentikan loop siklik
@@ -2118,25 +2121,33 @@ static void* cbHitungAtomic(void* atomic, void* data)
         st->hitLimit = 1;
         return nullptr; // perbaikan v0.2: kembalikan nullptr saat mencapai batas!
     }
-    st->visited[st->count++] = atomic;
-    return atomic;
+    st->visited[st->count++] = cleanAt;
+    return atomic; // kembalikan pointer bertag asli
 }
 
-static int hitungAtomicAman(std::uintptr_t clumpClean, bool* outFault)
+static int hitungAtomicAman(std::uintptr_t clumpRaw, bool* outFault)
 {
     if (outFault != nullptr) *outFault = false;
-    if (gFnRpClumpForAllAtomics == nullptr || clumpClean == 0) return -1;
+    if (gFnRpClumpForAllAtomics == nullptr || stripTbiPtr(clumpRaw) <= 0x10000ULL) return -1;
 
     gAtomicCbState.count = 0;
     gAtomicCbState.hitCycle = 0;
     gAtomicCbState.hitLimit = 0;
 
-    tulisLogRawLine("STEP BEFORE RpClumpForAllAtomics", false, true);
+    {
+        char bmsg[200];
+        StackBuf sb(bmsg, sizeof(bmsg));
+        sb.addStr("STEP BEFORE RpClumpForAllAtomics clumpRaw=");
+        sb.addHex64(clumpRaw);
+        sb.addStr(" clean=");
+        sb.addHex64(stripTbiPtr(clumpRaw));
+        tulisLogRawLine(sb.buf, false, true);
+    }
     volatile bool faulted = false;
     pasangGuardSinyal("RpClumpForAllAtomics");
     if (sigsetjmp(sGuardEnv, 1) == 0)
     {
-        gFnRpClumpForAllAtomics(reinterpret_cast<void*>(clumpClean), cbHitungAtomic, &gAtomicCbState);
+        gFnRpClumpForAllAtomics(reinterpret_cast<void*>(clumpRaw), cbHitungAtomic, &gAtomicCbState);
         lepasGuardSinyal();
     }
     else
@@ -2166,13 +2177,14 @@ static int hitungAtomicAman(std::uintptr_t clumpClean, bool* outFault)
 }
 
 // Kumpulkan nama RwFrame dalam urutan BFS (cocok dengan _rwFrameListInitialize RW 3.6)
-static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
+static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameRaw,
                                   std::vector<std::string>* outNames,
                                   std::vector<std::int32_t>* outParents)
 {
     if (outNames == nullptr || outParents == nullptr) return false;
     outNames->clear();
     outParents->clear();
+    const std::uintptr_t rootFrameClean = stripTbiPtr(rootFrameRaw);
     if (rootFrameClean <= 0x10000ULL || (gFnGetFrameNodeName == nullptr && gFnRpAnimFrameGetName == nullptr))
         return false;
 
@@ -2184,55 +2196,56 @@ static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
     rootCheck = stripTbiPtr(rootCheck);
     if (rootCheck != rootFrameClean) return false;
 
-    std::vector<std::uintptr_t> queue;
-    queue.push_back(rootFrameClean);
+    std::vector<std::uintptr_t> queueRaw;
+    queueRaw.push_back(rootFrameRaw);
     outParents->push_back(-1);
 
-    for (std::size_t i = 0; i < queue.size() && queue.size() < 512; ++i)
+    for (std::size_t i = 0; i < queueRaw.size() && queueRaw.size() < 512; ++i)
     {
-        std::uintptr_t cur = queue[i];
+        std::uintptr_t curClean = stripTbiPtr(queueRaw[i]);
         unsigned char cb[0xC8] = {};
-        if (!bacaMemAman(cur, cb, sizeof(cb)) || cb[0] != 0) return false;
+        if (!bacaMemAman(curClean, cb, sizeof(cb)) || cb[0] != 0) return false;
         std::uintptr_t childRaw = 0, curRoot = 0;
         std::memcpy(&childRaw, cb + 0xB0, 8);
         std::memcpy(&curRoot, cb + 0xC0, 8);
         if (stripTbiPtr(curRoot) != rootFrameClean) return false;
 
-        std::uintptr_t child = stripTbiPtr(childRaw);
+        std::uintptr_t childClean = stripTbiPtr(childRaw);
         int sibGuard = 0;
-        while (child > 0x10000ULL && sibGuard++ < 128 && queue.size() < 512)
+        while (childClean > 0x10000ULL && sibGuard++ < 128 && queueRaw.size() < 512)
         {
             unsigned char sb[0xC8] = {};
-            if (!bacaMemAman(child, sb, sizeof(sb)) || sb[0] != 0) return false;
-            std::uintptr_t sRoot = 0, sNext = 0;
+            if (!bacaMemAman(childClean, sb, sizeof(sb)) || sb[0] != 0) return false;
+            std::uintptr_t sRoot = 0, sNextRaw = 0;
             std::memcpy(&sRoot, sb + 0xC0, 8);
-            std::memcpy(&sNext, sb + 0xB8, 8);
+            std::memcpy(&sNextRaw, sb + 0xB8, 8);
             if (stripTbiPtr(sRoot) != rootFrameClean) return false;
 
             bool sudah = false;
-            for (std::size_t q = 0; q < queue.size(); ++q)
-                if (queue[q] == child) { sudah = true; break; }
+            for (std::size_t q = 0; q < queueRaw.size(); ++q)
+                if (stripTbiPtr(queueRaw[q]) == childClean) { sudah = true; break; }
             if (sudah) return false;
 
-            queue.push_back(child);
+            queueRaw.push_back(childRaw);
             outParents->push_back(static_cast<std::int32_t>(i));
-            child = stripTbiPtr(sNext);
+            childRaw = sNextRaw;
+            childClean = stripTbiPtr(childRaw);
         }
     }
 
-    outNames->reserve(queue.size());
-    for (std::size_t i = 0; i < queue.size(); ++i)
+    outNames->reserve(queueRaw.size());
+    for (std::size_t i = 0; i < queueRaw.size(); ++i)
     {
         const char* pName = nullptr;
         pasangGuardSinyal("FrameNodeName");
         if (sigsetjmp(sGuardEnv, 1) == 0)
         {
             if (gFnGetFrameNodeName != nullptr)
-                pName = gFnGetFrameNodeName(reinterpret_cast<void*>(queue[i]));
+                pName = gFnGetFrameNodeName(reinterpret_cast<void*>(queueRaw[i]));
             if ((pName == nullptr || stripTbiPtr(reinterpret_cast<std::uintptr_t>(pName)) <= 0x10000ULL) &&
                 gFnRpAnimFrameGetName != nullptr)
             {
-                pName = gFnRpAnimFrameGetName(reinterpret_cast<void*>(queue[i]));
+                pName = gFnRpAnimFrameGetName(reinterpret_cast<void*>(queueRaw[i]));
             }
             lepasGuardSinyal();
         }
@@ -2257,7 +2270,7 @@ static bool kumpulkanNamaFrameBFS(std::uintptr_t rootFrameClean,
 }
 
 // =======================================================
-// 9B. WATCHDOG SIGUSR2 & DUMPER DIAGNOSTIK v0.5 (ASYNC-SIGNAL-SAFE)
+// 9B. WATCHDOG SIGUSR2 & DUMPER DIAGNOSTIK v0.7 (ASYNC-SIGNAL-SAFE)
 // =======================================================
 static std::atomic<bool> gInClumpWrite{false};
 static std::atomic<bool> gWatchdogSigInstalled{false};
@@ -2579,9 +2592,9 @@ static void dumpNativeGeomV4(std::uintptr_t clumpAddr)
     }
 
     dumpSatuPtrGeomV4(geomAddr, 0x28u, "RpGeometry.matList.materials(+0x28)");
-    dumpSatuPtrGeomV4(geomAddr, 0x88u, "RpGeometry.mesh(+0x88)");
-    dumpSatuPtrGeomV4(geomAddr, 0x90u, "RpGeometry.repEntry(+0x90)");
-    dumpSatuPtrGeomV4(geomAddr, 0x98u, "RpGeometry.morph(+0x98)");
+    dumpSatuPtrGeomV4(geomAddr, 0x88u, "RpGeometry.morphTarget(+0x88)");
+    dumpSatuPtrGeomV4(geomAddr, 0x90u, "RpGeometry.mesh(+0x90)");
+    dumpSatuPtrGeomV4(geomAddr, 0x98u, "RpGeometry.repEntry(+0x98)");
 }
 static void dumpOpcodesV6()
 {
@@ -2681,15 +2694,16 @@ static void dumpSemuaAtomicDanGeomV6(std::uintptr_t clumpClean)
             {
                 std::uint32_t gFlags = 0, nTri = 0, nVert = 0, nMorph = 0, nMats = 0;
                 std::uint16_t refCnt = 0;
-                std::uintptr_t mesh = 0, rep = 0;
+                std::uintptr_t morph = 0, mesh = 0, rep = 0;
                 std::memcpy(&gFlags, gb + 0x10, 4);
                 std::memcpy(&refCnt, gb + 0x16, 2);
                 std::memcpy(&nTri, gb + 0x18, 4);
                 std::memcpy(&nVert, gb + 0x1C, 4);
                 std::memcpy(&nMorph, gb + 0x20, 4);
                 std::memcpy(&nMats, gb + 0x30, 4);
-                std::memcpy(&mesh, gb + 0x88, 8); mesh = stripTbiPtr(mesh);
-                std::memcpy(&rep, gb + 0x90, 8); rep = stripTbiPtr(rep);
+                std::memcpy(&morph, gb + 0x88, 8); morph = stripTbiPtr(morph);
+                std::memcpy(&mesh, gb + 0x90, 8); mesh = stripTbiPtr(mesh);
+                std::memcpy(&rep, gb + 0x98, 8); rep = stripTbiPtr(rep);
 
                 if (!seenG && (gFlags & 0x01000000u) != 0) ++nativeGeom;
                 if (refCnt > maxRef) maxRef = refCnt;
@@ -2701,6 +2715,7 @@ static void dumpSemuaAtomicDanGeomV6(std::uintptr_t clumpClean)
                 sb.addStr(" v="); sb.addU64(nVert);
                 sb.addStr(" m="); sb.addU64(nMorph);
                 sb.addStr(" mat="); sb.addU64(nMats);
+                sb.addStr(" mrp="); sb.addHex64(morph);
                 sb.addStr(" msh="); sb.addHex64(mesh);
                 sb.addStr(" rep="); sb.addHex64(rep);
             }
@@ -2732,7 +2747,8 @@ static void dumpSemuaAtomicDanGeomV6(std::uintptr_t clumpClean)
     tulisLogRawLine(sum.buf, false, true);
 }
 
-static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
+static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpRaw,
+                                         std::uintptr_t clumpClean,
                                          const std::string& rawFilePath,
                                          std::vector<std::uint8_t>* outRaw,
                                          bool* outDryRunOk,
@@ -2873,8 +2889,8 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
         StackBuf sb(afterOpen, sizeof(afterOpen));
         sb.addStr("STEP AFTER STREAM_OPEN via=");
         sb.addStr(openModeStr);
-        sb.addStr(" stream=");
-        sb.addHex64(stripTbiPtr(reinterpret_cast<std::uintptr_t>(stream)));
+        sb.addStr(" streamRaw=");
+        sb.addHex64(reinterpret_cast<std::uintptr_t>(stream));
         sb.addStr(" ownedByRw=");
         sb.addI64(ownedByRw ? 1 : 0);
         sb.addStr(" fault=");
@@ -2886,7 +2902,7 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
     {
         if (mapped != nullptr) munmap(mapped, kMaxRawBytes);
         if (outErr != nullptr)
-            *outErr = openFaulted ? "SIGSEGV/SIGBUS saat STREAM_OPEN (v0.5)." : "STREAM_OPEN mengembalikan NULL (v0.5).";
+            *outErr = openFaulted ? "SIGSEGV/SIGBUS saat STREAM_OPEN (v0.7)." : "STREAM_OPEN mengembalikan NULL (v0.7).";
         return false;
     }
 
@@ -2925,8 +2941,8 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
             StackBuf sb(dmsg, sizeof(dmsg));
             sb.addStr("STEP AFTER DRYRUN_WRITE rwWrite=");
             sb.addI64(dipakaiRwWrite ? 1 : 0);
-            sb.addStr(" ret=");
-            sb.addHex64(stripTbiPtr(reinterpret_cast<std::uintptr_t>(dryRet)));
+            sb.addStr(" retRaw=");
+            sb.addHex64(reinterpret_cast<std::uintptr_t>(dryRet));
             sb.addStr(" fault=");
             sb.addI64(dryFault ? 1 : 0);
             sb.addStr(" memPos=");
@@ -2969,7 +2985,7 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
         if (outDryRunOk != nullptr) *outDryRunOk = true;
         return true;
     }
-    // Pre-flight dump v0.6 (sebelum watchdog diaktifkan agar I/O tidak memakan batas 1500 ms)
+    // Pre-flight dump v0.7 (sebelum watchdog diaktifkan agar I/O tidak memakan batas 1500 ms)
     if (gCfg.preFlightDump)
     {
         if (gCfg.dumpOpcodes)
@@ -2985,7 +3001,19 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
     {
         tulisLogRawLine("DUMP_ONLY=1: melewati pemanggilan RpClumpStreamWrite.", false, true);
         if (ownedByRw && gFnRwStreamClose != nullptr)
-            (void)gFnRwStreamClose(stream, nullptr);
+        {
+            pasangGuardSinyal("DUMP_ONLY_CLOSE");
+            if (sigsetjmp(sGuardEnv, 1) == 0)
+            {
+                (void)gFnRwStreamClose(stream, nullptr);
+                lepasGuardSinyal();
+            }
+            else
+            {
+                lepasGuardSinyal();
+                logFaultZeroMalloc();
+            }
+        }
         if (mapped != nullptr) munmap(mapped, kMaxRawBytes);
         if (outErr != nullptr) *outErr = "DumpOnly=1 (diagnostik selesai tanpa freeze).";
         return false;
@@ -2996,13 +3024,18 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
     const pid_t mainTid = static_cast<pid_t>(syscall(SYS_gettid));
     const std::uint64_t wdSeq = gClumpWriteSeq.fetch_add(1u, std::memory_order_acq_rel) + 1u;
 
+    if (clumpClean == 0 && clumpRaw != 0)
+        clumpClean = stripTbiPtr(clumpRaw);
+
     {
-        char bmsg[240];
+        char bmsg[280];
         StackBuf sb(bmsg, sizeof(bmsg));
-        sb.addStr("STEP BEFORE RpClumpStreamWrite clump=");
+        sb.addStr("STEP BEFORE RpClumpStreamWrite clumpRaw=");
+        sb.addHex64(clumpRaw);
+        sb.addStr(" clean=");
         sb.addHex64(clumpClean);
-        sb.addStr(" stream=");
-        sb.addHex64(stripTbiPtr(reinterpret_cast<std::uintptr_t>(stream)));
+        sb.addStr(" streamRaw=");
+        sb.addHex64(reinterpret_cast<std::uintptr_t>(stream));
         sb.addStr(" wdReady=");
         sb.addI64(wdReady ? 1 : 0);
         sb.addStr(" tid=");
@@ -3034,7 +3067,7 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
     pasangGuardSinyal("RpClumpStreamWrite");
     if (sigsetjmp(sGuardEnv, 1) == 0)
     {
-        writeRet = gFnRpClumpStreamWrite(reinterpret_cast<void*>(clumpClean), stream);
+        writeRet = gFnRpClumpStreamWrite(reinterpret_cast<void*>(clumpRaw), stream);
         lepasGuardSinyal();
     }
     else
@@ -3048,8 +3081,8 @@ static bool jalankanClumpStreamWriteAman(std::uintptr_t clumpClean,
     {
         char amsg[200];
         StackBuf sb(amsg, sizeof(amsg));
-        sb.addStr("STEP AFTER RpClumpStreamWrite ret=");
-        sb.addHex64(stripTbiPtr(reinterpret_cast<std::uintptr_t>(writeRet)));
+        sb.addStr("STEP AFTER RpClumpStreamWrite retRaw=");
+        sb.addHex64(reinterpret_cast<std::uintptr_t>(writeRet));
         sb.addStr(" fault=");
         sb.addI64(writeFaulted ? 1 : 0);
         tulisLogRawLine(sb.buf, false, true);
@@ -4022,15 +4055,17 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
         sb.addStr("STEP ENTER eksporSatuClump label=");
         sb.addStr(labelSuf.c_str());
         sb.addStr(" clumpRaw=");
+        sb.addHex64(clumpRaw);
+        sb.addStr(" clean=");
         sb.addHex64(stripTbiPtr(clumpRaw));
         tulisLogRawLine(sb.buf, false, true);
     }
 
     tulisLogRawLine("STEP BEFORE cekClumpValid", false, true);
-    std::uintptr_t clumpClean = 0, rootFrame = 0, atomNext = 0, atomPrev = 0;
+    std::uintptr_t clumpClean = 0, rootFrame = 0, rootFrameRaw = 0, atomNext = 0, atomPrev = 0;
     bool hasAtomics = false;
     unsigned char hdr32[0x20] = {};
-    bool valid = cekClumpValid(clumpRaw, &clumpClean, &rootFrame, &hasAtomics, hdr32, &atomNext, &atomPrev);
+    bool valid = cekClumpValid(clumpRaw, &clumpClean, &rootFrame, &hasAtomics, hdr32, &atomNext, &atomPrev, &rootFrameRaw);
     {
         char after[320];
         StackBuf sb(after, sizeof(after));
@@ -4088,7 +4123,7 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
     else
     {
         bool atomicFault = false;
-        int cbCount = hitungAtomicAman(clumpClean, &atomicFault);
+        int cbCount = hitungAtomicAman(clumpRaw, &atomicFault);
         if (atomicFault || (cbCount <= 0 && !gCfg.dryRunStream))
         {
             std::string alasan = atomicFault ? "SIGSEGV/SIGBUS saat RpClumpForAllAtomics" : "0 atomic di RpClump";
@@ -4106,7 +4141,7 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
     if (gCfg.injectNodeName && rootFrame != 0)
     {
         tulisLogRawLine("STEP BEFORE kumpulkanNamaFrameBFS", false, true);
-        kumpulkanNamaFrameBFS(rootFrame, &fbNames, &fbParents);
+        kumpulkanNamaFrameBFS(rootFrameRaw, &fbNames, &fbParents);
         tulisLogRawLine("STEP AFTER kumpulkanNamaFrameBFS", false, true);
     }
 
@@ -4117,7 +4152,7 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
     std::vector<std::uint8_t> rawBuf;
     std::string writeErr;
     bool dryOk = false;
-    if (!jalankanClumpStreamWriteAman(clumpClean, rawPath, &rawBuf, &dryOk, &writeErr))
+    if (!jalankanClumpStreamWriteAman(clumpRaw, clumpClean, rawPath, &rawBuf, &dryOk, &writeErr))
     {
         tulisDumpStrukturZeroMalloc(info, clumpClean, rootFrame, walkRep.firstLink,
                                     "DIAG", labelSuf.c_str(), writeErr.c_str());
@@ -4185,7 +4220,7 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
     FILE* rf = std::fopen(repPath.c_str(), "w");
     if (rf != nullptr)
     {
-        std::fprintf(rf, "=== DFF UNLOCK v0.5 REPORT ===\n");
+        std::fprintf(rf, "=== DFF UNLOCK v0.7 REPORT ===\n");
         std::fprintf(rf, "Model ID     : %u (%s / %s)\n",
                      static_cast<unsigned>(info.modelId),
                      info.modelName.empty() ? "-" : info.modelName.c_str(),
@@ -4194,8 +4229,10 @@ static bool eksporSatuClump(const InfoTargetVeh& info, std::uintptr_t clumpRaw,
         std::fprintf(rf, "Stream Info  : img=%u pos=%u sz=%u state=%u\n",
                      static_cast<unsigned>(info.imgId), info.cdPosn, info.cdSize,
                      static_cast<unsigned>(info.streamState));
-        std::fprintf(rf, "Sumber Clump : %s @ 0x%llX (preAtomics=%d, backend=%d)\n",
-                     labelSuf.c_str(), static_cast<unsigned long long>(clumpClean),
+        std::fprintf(rf, "Sumber Clump : %s raw=0x%llX clean=0x%llX (preAtomics=%d, backend=%d)\n",
+                     labelSuf.c_str(),
+                     static_cast<unsigned long long>(clumpRaw),
+                     static_cast<unsigned long long>(clumpClean),
                      atomicCountPre, gCfg.streamBackend);
         std::fprintf(rf, "Output DFF   : %s\n", dffPath.c_str());
         std::fprintf(rf, "Ukuran       : raw=%zu byte -> clean=%zu byte\n", rawBuf.size(), finalBuf.size());
@@ -4731,7 +4768,7 @@ static void buatTombolDiUI(void*)
         std::snprintf(buf, sizeof(buf), "Tombol UNLOCK siap! pos=(%d,%d) sz=%dx%d WM=%d",
                       targetX, targetY, wPx, hPx, berhasilWM ? 1 : 0);
         tulisLog(buf);
-        antreToast(false, "DffUnlock v0.5 siap!");
+        antreToast(false, "DffUnlock v0.7 siap!");
         kurasAntreanToastDiUI(env, gActivityRef);
     }
     else
@@ -4964,9 +5001,9 @@ extern "C" void OnModLoad()
     salinCStrAman(gPathLogCStr, sizeof(gPathLogCStr), gPathLog.c_str());
     salinCStrAman(gPathReconCStr, sizeof(gPathReconCStr), gPathRecon.c_str());
 
-    tulisLogRawLine("=== DFF UNLOCK v0.6 DIMUAT ===", true, true);
-    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_6_main.cpp (from v0.5)", false, true);
-    tulisReconRawLine("=== DFF UNLOCK v0.6 DIAGNOSTIK ===", true, true);
+    tulisLogRawLine("=== DFF UNLOCK v0.7 DIMUAT ===", true, true);
+    tulisLogRawLine("BUILD_TAG: DffUnlock_v0_7_main.cpp (from v0.6, TBI-preserve fix)", false, true);
+    tulisReconRawLine("=== DFF UNLOCK v0.7 DIAGNOSTIK ===", true, true);
     muatConfig(gPathIni);
     cekSemuaSlotAML();
     siapkanFolderOutput();
@@ -5004,5 +5041,5 @@ extern "C" void OnModLoad()
                     : "GAGAL memasang Hook CGame::Process().",
                     false, true);
 
-    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.5 loaded.");
+    __android_log_print(ANDROID_LOG_INFO, "DffUnlock", "DffUnlock v0.7 loaded.");
 }
